@@ -257,19 +257,19 @@ class _PinUnlockScreenState extends State<PinUnlockScreen> {
     body: SafeArea(
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 444),
+          constraints: const BoxConstraints(maxWidth: 480),
           child: ListView(
             shrinkWrap: true,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 24),
             children: [
               const Center(
                 child: StoklyIconBadge(
-                  icon: Icons.lock_outline,
+                  icon: Icons.lock_outline_rounded,
                   color: StoklyTheme.forest,
                   background: StoklyTheme.stockBg,
-                  size: 68,
-                  iconSize: 32,
-                  radius: 22,
+                  size: 72,
+                  iconSize: 34,
+                  radius: 24,
                 ),
               ),
               const SizedBox(height: 18),
@@ -291,6 +291,10 @@ class _PinUnlockScreenState extends State<PinUnlockScreen> {
               ),
               const SizedBox(height: 24),
               Card(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(StoklyTheme.radiusXl),
+                  side: const BorderSide(color: StoklyTheme.border),
+                ),
                 child: Padding(
                   padding: const EdgeInsets.all(20),
                   child: Column(
@@ -345,11 +349,10 @@ class PinField extends StatelessWidget {
       FilteringTextInputFormatter.digitsOnly,
       LengthLimitingTextInputFormatter(6),
     ],
-    decoration: InputDecoration(
-      labelText: label,
-      errorText: error,
-      errorMaxLines: 2,
-    ),
+    decoration: StoklyTheme.fieldDecoration(
+      label: label,
+      icon: Icons.pin_outlined,
+    ).copyWith(errorText: error),
     onSubmitted: onSubmitted == null ? null : (_) => onSubmitted!(),
   );
 }

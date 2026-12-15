@@ -1,6 +1,11 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 
 import 'app_lock.dart';
+import 'backup_dialogs.dart';
+import 'rupiah.dart';
+import 'stock_item_photo.dart';
 import 'storage.dart';
 import 'theme.dart';
 
@@ -12,6 +17,7 @@ class ShopProfileScreen extends StatefulWidget {
     required this.lock,
     required this.onSaved,
     required this.onReset,
+    required this.onImported,
   });
 
   final ShopProfile profile;
@@ -19,6 +25,7 @@ class ShopProfileScreen extends StatefulWidget {
   final AppLock lock;
   final ValueChanged<ShopProfile> onSaved;
   final VoidCallback onReset;
+  final ValueChanged<ShopProfile> onImported;
 
   @override
   State<ShopProfileScreen> createState() => _ShopProfileScreenState();
@@ -29,6 +36,39 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
   late final _name = TextEditingController(text: widget.profile.name);
   late final _category = TextEditingController(text: widget.profile.category);
   bool _saving = false;
+  late Future<int> _archivedCount = _loadArchivedCount();
+
+  Future<int> _loadArchivedCount() async {
+    final rows = await widget.storage.items(
+      includePhotos: false,
+      includeArchived: true,
+    );
+    return rows.where((row) => (row['archived'] as int? ?? 0) == 1).length;
+  }
+
+  Future<void> _openArchived() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ArchivedItemsScreen(storage: widget.storage),
+      ),
+    );
+    if (mounted) {
+      setState(() => _archivedCount = _loadArchivedCount());
+    }
+  }
+
+  Future<void> _export() => showExportBackupDialog(context, widget.storage);
+
+  Future<void> _import() async {
+    final profile = await showImportBackupDialog(context, widget.storage);
+    if (!mounted || profile == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+    widget.onImported(profile);
+    Navigator.of(context).pop();
+    messenger.showSnackBar(
+      const SnackBar(content: Text('Data toko berhasil diimpor.')),
+    );
+  }
 
   @override
   void dispose() {
@@ -89,13 +129,13 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Profil')),
+      appBar: AppBar(titleSpacing: 16, title: const Text('Profil')),
       body: SafeArea(
         child: Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 544),
+            constraints: const BoxConstraints(maxWidth: 600),
             child: ListView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
               children: [
                 const Text(
                   'Profil toko',
@@ -106,7 +146,7 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
                     letterSpacing: -0.2,
                   ),
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
                 Card(
                   child: Padding(
                     padding: const EdgeInsets.all(14),
@@ -115,6 +155,69 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              gradient: const LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [
+                                  StoklyTheme.forest,
+                                  StoklyTheme.forestLight,
+                                ],
+                              ),
+                              borderRadius: BorderRadius.circular(
+                                StoklyTheme.radiusSm,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: Image.asset(
+                                    'assets/stokly-icon.png',
+                                    width: 30,
+                                    height: 30,
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        widget.profile.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                      Text(
+                                        widget.profile.category,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: StoklyTheme.mint.withValues(
+                                            alpha: 0.88,
+                                          ),
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 12),
                           TextFormField(
                             controller: _name,
                             textInputAction: TextInputAction.next,
@@ -151,7 +254,7 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
                     ),
                   ),
                 ),
-                const SizedBox(height: 22),
+                const SizedBox(height: 16),
                 ListenableBuilder(
                   listenable: widget.lock,
                   builder: (context, _) {
@@ -308,9 +411,181 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
                     );
                   },
                 ),
-                const SizedBox(height: 22),
+                const SizedBox(height: 16),
+                const Text(
+                  'Data & cadangan',
+                  style: TextStyle(
+                    color: StoklyTheme.ink,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.2,
+                  ),
+                ),
+                const SizedBox(height: 10),
                 Card(
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    children: [
+                      FutureBuilder<int>(
+                        future: _archivedCount,
+                        builder: (context, snapshot) {
+                          final count = snapshot.data ?? 0;
+                          return ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 6,
+                            ),
+                            leading: const StoklyIconBadge(
+                              icon: Icons.archive_outlined,
+                              color: StoklyTheme.stockColor,
+                              background: StoklyTheme.stockBg,
+                            ),
+                            title: const Text(
+                              'Barang diarsipkan',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w700,
+                                color: StoklyTheme.ink,
+                              ),
+                            ),
+                            subtitle: Text(
+                              count > 0
+                                  ? '$count barang diarsipkan'
+                                  : 'Lihat dan pulihkan barang yang sudah habis',
+                              style: const TextStyle(
+                                color: StoklyTheme.muted,
+                                fontSize: 13,
+                              ),
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (count > 0) ...[
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: StoklyTheme.stockBg,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      '$count',
+                                      style: const TextStyle(
+                                        color: StoklyTheme.forest,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
+                                const Icon(
+                                  Icons.chevron_right,
+                                  color: StoklyTheme.muted,
+                                ),
+                              ],
+                            ),
+                            onTap: _saving ? null : _openArchived,
+                          );
+                        },
+                      ),
+                      const Divider(
+                        height: 1,
+                        indent: 72,
+                        color: StoklyTheme.border,
+                      ),
+                      ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 6,
+                        ),
+                        leading: const StoklyIconBadge(
+                          icon: Icons.file_download_outlined,
+                          color: StoklyTheme.forest,
+                          background: StoklyTheme.stockBg,
+                        ),
+                        title: const Text(
+                          'Ekspor data',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: StoklyTheme.ink,
+                          ),
+                        ),
+                        subtitle: const Text(
+                          'Simpan atau salin cadangan data toko',
+                          style: TextStyle(
+                            color: StoklyTheme.muted,
+                            fontSize: 13,
+                          ),
+                        ),
+                        trailing: const Icon(
+                          Icons.chevron_right,
+                          color: StoklyTheme.muted,
+                        ),
+                        onTap: _saving ? null : _export,
+                      ),
+                      const Divider(
+                        height: 1,
+                        indent: 72,
+                        color: StoklyTheme.border,
+                      ),
+                      ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 6,
+                        ),
+                        leading: const StoklyIconBadge(
+                          icon: Icons.file_upload_outlined,
+                          color: StoklyTheme.capitalColor,
+                          background: StoklyTheme.capitalBg,
+                        ),
+                        title: const Text(
+                          'Impor data',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: StoklyTheme.ink,
+                          ),
+                        ),
+                        subtitle: const Text(
+                          'Pulihkan data dari file atau teks JSON',
+                          style: TextStyle(
+                            color: StoklyTheme.muted,
+                            fontSize: 13,
+                          ),
+                        ),
+                        trailing: const Icon(
+                          Icons.chevron_right,
+                          color: StoklyTheme.muted,
+                        ),
+                        onTap: _saving ? null : _import,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 16),
+                const Text(
+                  'Zona berbahaya',
+                  style: TextStyle(
+                    color: StoklyTheme.expenseColor,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.1,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Card(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(StoklyTheme.radiusMd),
+                    side: BorderSide(
+                      color: StoklyTheme.expenseColor.withValues(alpha: 0.25),
+                    ),
+                  ),
                   child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 4,
+                    ),
                     leading: const StoklyIconBadge(
                       icon: Icons.delete_forever_outlined,
                       color: StoklyTheme.expenseColor,
@@ -324,6 +599,10 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
                       ),
                     ),
                     subtitle: const Text('Hapus data toko dari perangkat ini'),
+                    trailing: const Icon(
+                      Icons.chevron_right,
+                      color: StoklyTheme.expenseColor,
+                    ),
                     onTap: _saving ? null : _reset,
                   ),
                 ),
@@ -407,7 +686,7 @@ class _ResetDialogState extends State<_ResetDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Profil toko, barang, modal, pemasukan, pengeluaran, dan PIN akan dihapus dari perangkat ini. Penghapusan tidak dapat dibatalkan.',
+              'Profil toko, barang, modal, penjualan, pengeluaran, dan PIN akan dihapus dari perangkat ini. Penghapusan tidak dapat dibatalkan.',
             ),
             if (widget.lock.enabled) ...[
               const SizedBox(height: 16),
@@ -578,6 +857,305 @@ class _PinSettingsState extends State<_PinSettings> {
           child: Text(widget.remove ? 'Nonaktifkan' : 'Simpan PIN'),
         ),
       ],
+    );
+  }
+}
+
+class ArchivedItemsScreen extends StatefulWidget {
+  const ArchivedItemsScreen({super.key, required this.storage});
+
+  final StoklyStorage storage;
+
+  @override
+  State<ArchivedItemsScreen> createState() => _ArchivedItemsScreenState();
+}
+
+class _ArchivedItemsScreenState extends State<ArchivedItemsScreen> {
+  List<Map<String, Object?>>? _items;
+  bool _loadFailed = false;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final rows = await widget.storage.items(includeArchived: true);
+      final archived = rows
+          .where((row) => (row['archived'] as int? ?? 0) == 1)
+          .toList();
+      if (mounted) {
+        setState(() {
+          _items = archived;
+          _loadFailed = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loadFailed = true);
+    }
+  }
+
+  Future<void> _restore(Map<String, Object?> row) async {
+    final id = row['id'] as int;
+    final name = row['name'] as String;
+    setState(() => _saving = true);
+    try {
+      await widget.storage.setItemArchived(id, false);
+      await _load();
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('$name dipulihkan dari arsip.')));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Barang gagal dipulihkan. Coba lagi.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _delete(Map<String, Object?> row) async {
+    final id = row['id'] as int;
+    final name = row['name'] as String;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Row(
+          children: [
+            StoklyIconBadge(
+              icon: Icons.delete_outline,
+              color: StoklyTheme.expenseColor,
+              background: StoklyTheme.expenseBg,
+              size: 38,
+              iconSize: 19,
+              radius: 11,
+            ),
+            SizedBox(width: 12),
+            Expanded(child: Text('Hapus barang?')),
+          ],
+        ),
+        content: Text('$name akan dihapus permanen dari daftar barang.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Batal'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: StoklyTheme.expenseColor,
+            ),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Hapus'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    setState(() => _saving = true);
+    try {
+      await widget.storage.deleteItem(id);
+      await _load();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Barang gagal dihapus. Coba lagi.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = _items;
+    return Scaffold(
+      appBar: AppBar(
+        titleSpacing: 16,
+        title: const Text('Barang diarsipkan'),
+        bottom: _saving
+            ? const PreferredSize(
+                preferredSize: Size.fromHeight(3),
+                child: LinearProgressIndicator(),
+              )
+            : null,
+      ),
+      body: SafeArea(
+        child: items == null
+            ? (_loadFailed
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const StoklyIconBadge(
+                            icon: Icons.error_outline,
+                            color: StoklyTheme.expenseColor,
+                            background: StoklyTheme.expenseBg,
+                            size: 52,
+                            iconSize: 26,
+                            radius: 16,
+                          ),
+                          const SizedBox(height: 12),
+                          const Text('Daftar arsip gagal dimuat.'),
+                          TextButton(
+                            onPressed: () {
+                              setState(() => _loadFailed = false);
+                              _load();
+                            },
+                            child: const Text('Coba lagi'),
+                          ),
+                        ],
+                      ),
+                    )
+                  : const Center(child: CircularProgressIndicator()))
+            : Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 680),
+                  child: items.isEmpty
+                      ? const Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              StoklyIconBadge(
+                                icon: Icons.archive_outlined,
+                                color: StoklyTheme.stockColor,
+                                background: StoklyTheme.stockBg,
+                                size: 64,
+                                iconSize: 30,
+                                radius: 20,
+                              ),
+                              SizedBox(height: 14),
+                              Text(
+                                'Tidak ada barang diarsipkan',
+                                style: TextStyle(
+                                  color: StoklyTheme.ink,
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              SizedBox(height: 6),
+                              Text(
+                                'Barang yang stoknya habis dapat diarsipkan dari halaman Barang.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: StoklyTheme.muted,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                          itemCount: items.length,
+                          separatorBuilder: (_, _) =>
+                              const SizedBox(height: 10),
+                          itemBuilder: (context, index) {
+                            final row = items[index];
+                            final name = row['name'] as String;
+                            final costPrice = row['cost_price'] as int?;
+                            final salePrice = row['sale_price'] as int?;
+                            final photo = row['photo'] as Uint8List?;
+                            final details = [
+                              'Modal: ${costPrice == null ? '—' : rupiah(BigInt.from(costPrice))}',
+                              'Jual: ${salePrice == null ? '—' : rupiah(BigInt.from(salePrice))}',
+                            ].join(' · ');
+
+                            return Card(
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(
+                                  StoklyTheme.radiusMd,
+                                ),
+                                side: const BorderSide(
+                                  color: StoklyTheme.border,
+                                ),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 10,
+                                ),
+                                child: Row(
+                                  children: [
+                                    if (photo != null)
+                                      StockPhotoThumbnail(
+                                        photo: photo,
+                                        size: 42,
+                                      )
+                                    else
+                                      const StoklyIconBadge(
+                                        icon: Icons.inventory_2_outlined,
+                                        color: StoklyTheme.stockColor,
+                                        background: StoklyTheme.stockBg,
+                                      ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: StoklyTheme.ink,
+                                              fontSize: 14.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            details,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: StoklyTheme.muted,
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'Pulihkan $name',
+                                      onPressed: _saving
+                                          ? null
+                                          : () => _restore(row),
+                                      icon: const Icon(
+                                        Icons.unarchive_outlined,
+                                        color: StoklyTheme.forest,
+                                        size: 20,
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'Hapus $name',
+                                      onPressed: _saving
+                                          ? null
+                                          : () => _delete(row),
+                                      icon: const Icon(
+                                        Icons.delete_outline,
+                                        color: StoklyTheme.muted,
+                                        size: 20,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ),
+      ),
     );
   }
 }

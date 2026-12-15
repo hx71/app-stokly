@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
-import 'rupiah.dart';
 import 'package:flutter/services.dart';
 
+import 'backup_dialogs.dart';
+import 'rupiah.dart';
 import 'storage.dart';
+import 'theme.dart';
 
 class ShopSetupScreen extends StatefulWidget {
   const ShopSetupScreen({
@@ -52,42 +54,47 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
     }
   }
 
-  static const _forest = Color(0xFF103B34);
-  static const _ink = Color(0xFF182F28);
-  static const _muted = Color(0xFF52655E);
+  Future<void> _importBackup() async {
+    if (_saving) return;
+    final profile = await showImportBackupDialog(context, widget.storage);
+    if (mounted && profile != null) {
+      widget.onComplete(profile);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final labelStyle = theme.textTheme.labelLarge?.copyWith(
-      color: _ink,
+      color: StoklyTheme.ink,
       fontWeight: FontWeight.w700,
     );
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.dark,
       child: Scaffold(
-        backgroundColor: const Color(0xFFF5F7F3),
+        backgroundColor: StoklyTheme.background,
         body: SafeArea(
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 524),
+              constraints: const BoxConstraints(maxWidth: 600),
               child: Form(
                 key: _form,
                 child: ListView(
                   keyboardDismissBehavior:
                       ScrollViewKeyboardDismissBehavior.onDrag,
-                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+                  padding: const EdgeInsets.fromLTRB(12, 16, 12, 28),
                   children: [
                     _header(theme),
                     const SizedBox(height: 16),
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(color: const Color(0xFFE2E9E1)),
+                    Card(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          StoklyTheme.radiusXl,
+                        ),
+                        side: const BorderSide(color: StoklyTheme.border),
                       ),
                       child: Padding(
-                        padding: const EdgeInsets.all(18),
+                        padding: const EdgeInsets.all(16),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
@@ -98,9 +105,9 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
                               enabled: !_saving,
                               textCapitalization: TextCapitalization.words,
                               textInputAction: TextInputAction.next,
-                              decoration: _fieldDecoration(
-                                'Contoh: Toko Melati',
-                                Icons.storefront_outlined,
+                              decoration: StoklyTheme.fieldDecoration(
+                                hint: 'Contoh: Toko Melati',
+                                icon: Icons.storefront_outlined,
                               ),
                               validator: (value) => value!.trim().isEmpty
                                   ? 'Masukkan nama toko.'
@@ -114,9 +121,9 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
                               enabled: !_saving,
                               textCapitalization: TextCapitalization.sentences,
                               textInputAction: TextInputAction.next,
-                              decoration: _fieldDecoration(
-                                'Contoh: Sembako',
-                                Icons.category_outlined,
+                              decoration: StoklyTheme.fieldDecoration(
+                                hint: 'Contoh: Sembako',
+                                icon: Icons.category_outlined,
                               ),
                               validator: (value) => value!.trim().isEmpty
                                   ? 'Masukkan kategori toko.'
@@ -132,21 +139,26 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
                               keyboardType: TextInputType.number,
                               textInputAction: TextInputAction.done,
                               onFieldSubmitted: (_) => _save(),
-                              decoration: _fieldDecoration('0').copyWith(
-                                prefixIcon: const Padding(
-                                  padding: EdgeInsets.symmetric(horizontal: 14),
-                                  child: Text(
-                                    'Rp',
-                                    style: TextStyle(
-                                      color: _forest,
-                                      fontWeight: FontWeight.w700,
+                              decoration:
+                                  StoklyTheme.fieldDecoration(
+                                    hint: '0',
+                                  ).copyWith(
+                                    prefixIcon: const Padding(
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                      ),
+                                      child: Text(
+                                        'Rp',
+                                        style: TextStyle(
+                                          color: StoklyTheme.forest,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    prefixIconConstraints: const BoxConstraints(
+                                      minWidth: 48,
                                     ),
                                   ),
-                                ),
-                                prefixIconConstraints: const BoxConstraints(
-                                  minWidth: 48,
-                                ),
-                              ),
                               validator: (value) {
                                 if (parseRupiahInput(value) == null) {
                                   return 'Masukkan nominal rupiah yang valid.';
@@ -155,22 +167,29 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
                               },
                             ),
                             const SizedBox(height: 8),
-                            Text(
-                              'Isi 0 jika modal sudah tercatat atau belum ada.',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: _muted,
-                              ),
+                            Row(
+                              children: [
+                                const Icon(
+                                  Icons.info_outline,
+                                  size: 15,
+                                  color: StoklyTheme.muted,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    'Isi 0 jika modal sudah tercatat atau belum ada.',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: StoklyTheme.muted,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                             const SizedBox(height: 22),
                             FilledButton(
                               onPressed: _saving ? null : _save,
                               style: FilledButton.styleFrom(
-                                backgroundColor: _forest,
-                                foregroundColor: Colors.white,
-                                minimumSize: const Size.fromHeight(54),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
+                                minimumSize: const Size.fromHeight(52),
                               ),
                               child: Row(
                                 mainAxisAlignment: MainAxisAlignment.center,
@@ -188,6 +207,7 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
                                       dimension: 16,
                                       child: CircularProgressIndicator(
                                         strokeWidth: 2,
+                                        color: Colors.white,
                                       ),
                                     )
                                   else
@@ -197,6 +217,29 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
                                     ),
                                 ],
                               ),
+                            ),
+                            const SizedBox(height: 10),
+                            OutlinedButton.icon(
+                              onPressed: _saving ? null : _importBackup,
+                              style: OutlinedButton.styleFrom(
+                                minimumSize: const Size.fromHeight(48),
+                                side: const BorderSide(
+                                  color: StoklyTheme.borderStrong,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                foregroundColor: StoklyTheme.forest,
+                                textStyle: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 14.5,
+                                ),
+                              ),
+                              icon: const Icon(
+                                Icons.file_upload_outlined,
+                                size: 19,
+                              ),
+                              label: const Text('Impor dari cadangan'),
                             ),
                           ],
                         ),
@@ -213,94 +256,59 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
   }
 
   Widget _header(ThemeData theme) {
-    return Container(
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [_forest, Color(0xFF19574A)],
-        ),
-        borderRadius: BorderRadius.circular(24),
-      ),
-      child: Stack(
+    return StoklyHeroCard(
+      padding: const EdgeInsets.all(22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          PositionedDirectional(
-            end: -38,
-            top: -38,
-            child: IgnorePointer(
-              child: DecoratedBox(
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(3),
                 decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: Border.all(color: const Color(0x269AE8BA), width: 24),
+                  color: Colors.white.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(14),
                 ),
-                child: const SizedBox.square(dimension: 174),
-              ),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: Image.asset(
-                        'assets/stokly-icon.png',
-                        width: 42,
-                        height: 42,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Flexible(
-                      child: Text(
-                        'Stokly',
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          color: const Color(0xFFD9F3E1),
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 20),
-                Text(
-                  'Siapkan toko Anda',
-                  style: theme.textTheme.headlineMedium?.copyWith(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.8,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(11),
+                  child: Image.asset(
+                    'assets/stokly-icon.png',
+                    width: 40,
+                    height: 40,
                   ),
                 ),
-              ],
+              ),
+              const SizedBox(width: 12),
+              Flexible(
+                child: Text(
+                  'Stokly',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    color: StoklyTheme.mint,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.2,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          Text(
+            'Siapkan toko Anda',
+            style: theme.textTheme.headlineMedium?.copyWith(
+              color: Colors.white,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.8,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Catat stok barang, modal, dan arus kas toko dengan rapi.',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: StoklyTheme.mint.withValues(alpha: 0.9),
             ),
           ),
         ],
       ),
-    );
-  }
-
-  InputDecoration _fieldDecoration(String hint, [IconData? icon]) {
-    final radius = BorderRadius.circular(14);
-    return InputDecoration(
-      hintText: hint,
-      hintStyle: const TextStyle(color: _muted),
-      prefixIcon: icon == null ? null : Icon(icon, size: 20, color: _forest),
-      filled: true,
-      fillColor: const Color(0xFFF5F8F4),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-      border: OutlineInputBorder(borderRadius: radius),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: radius,
-        borderSide: const BorderSide(color: Color(0xFFDCE6DE)),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: radius,
-        borderSide: const BorderSide(color: _forest, width: 1.5),
-      ),
-      errorMaxLines: 2,
     );
   }
 }

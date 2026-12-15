@@ -1,11 +1,11 @@
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:app_stokly/app_lock.dart';
 import 'package:app_stokly/main.dart';
 import 'package:app_stokly/shop_profile.dart';
 import 'package:app_stokly/storage.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -36,7 +36,7 @@ void main() {
       of: find.byType(ShopProfileScreen),
       matching: find.byType(ListView),
     );
-    await tester.drag(profileList, const Offset(0, -360));
+    await tester.drag(profileList, const Offset(0, -520));
     await tester.pumpAndSettle();
     await tester.tap(reset);
     await tester.pumpAndSettle();
@@ -160,6 +160,167 @@ void main() {
     await tester.tap(find.text('Nonaktifkan'));
     await tester.pumpAndSettle();
     expect(find.text('Aktifkan PIN'), findsOneWidget);
+  });
+
+  testWidgets('manages archived items from profile menu', (tester) async {
+    final storage = TestStorage();
+    await storage.writeItem(null, 'Gula', 0, costPrice: 10000, salePrice: 12000);
+    await storage.setItemArchived(1, true);
+
+    await tester.pumpWidget(StoklyApp(storage: storage));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Profil'));
+    await tester.pumpAndSettle();
+
+    final menu = find.text('Barang diarsipkan');
+    final profileList = find.descendant(
+      of: find.byType(ShopProfileScreen),
+      matching: find.byType(ListView),
+    );
+    await tester.scrollUntilVisible(
+      menu,
+      200,
+      scrollable: find
+          .descendant(of: profileList, matching: find.byType(Scrollable))
+          .first,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('1 barang diarsipkan'), findsOneWidget);
+
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    expect(find.text('Gula'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Pulihkan Gula'));
+    await tester.pumpAndSettle();
+    expect(find.text('Tidak ada barang diarsipkan'), findsOneWidget);
+  });
+
+  test('exports and imports full store backup in SQLite', () async {
+    SharedPreferencesAsyncPlatform.instance =
+        InMemorySharedPreferencesAsync.empty();
+    sqfliteFfiInit();
+    final source = StoklyStorage(
+      factory: databaseFactoryFfi,
+      path: inMemoryDatabasePath,
+    );
+    addTearDown(() async => (await source.database).close());
+    await source.createShop((name: 'Toko Sumber', category: 'Sembako'), 50000);
+    await source.recordPurchase(
+      itemName: 'Kopi',
+      quantity: 5,
+      unitCost: 4000,
+      salePrice: 7000,
+      photo: Uint8List.fromList([1, 2, 3, 4]),
+    );
+    await source.recordSale(itemId: 1, quantity: 2, unitPrice: 7000);
+    await source.writeItem(null, 'Gula', 0, costPrice: 10000, salePrice: 12000);
+    await source.setItemArchived(2, true);
+
+    final backup = await source.exportBackupJson();
+    await (await source.database).close();
+
+    final targetDir = await Directory.systemTemp.createTemp('stokly_backup_');
+    addTearDown(() async => targetDir.delete(recursive: true));
+    final target = StoklyStorage(
+      factory: databaseFactoryFfi,
+      path: '${targetDir.path}/target.db',
+    );
+    addTearDown(() async => (await target.database).close());
+    await target.createShop((name: 'Toko Lama', category: 'Umum'), 1000);
+
+    final profile = await target.importBackupJson(backup);
+    expect(profile, (name: 'Toko Sumber', category: 'Sembako'));
+
+    final items = await target.items(includeArchived: true);
+    expect(items, hasLength(2));
+    expect(items[0]['name'], 'Kopi');
+    expect(items[0]['quantity'], 3);
+    expect(items[0]['photo'], Uint8List.fromList([1, 2, 3, 4]));
+    expect(items[1]['name'], 'Gula');
+    expect(items[1]['archived'], 1);
+
+    final cash = await target.cash();
+    expect(cash, hasLength(3));
+    expect(cash.first['item_id'], 1);
+    expect(cash.first['quantity'], 2);
+
+    await expectLater(
+      target.importBackupJson('{"app":"other","version":1}'),
+      throwsA(isA<FormatException>()),
+    );
+    expect(await target.shop(), profile);
+  });
+
+  testWidgets('exports and imports backup data from profile menu', (
+    tester,
+  ) async {
+    String? copiedText;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copiedText = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+
+    final source = TestStorage();
+    source.profile = (name: 'Toko Asal', category: 'Kopi');
+    await source.recordCash(CashKind.capital, 25000, 'Modal awal');
+    await source.writeItem(null, 'Kopi', 4, costPrice: 5000, salePrice: 8000);
+    final backupJson = await source.exportBackupJson();
+
+    final target = TestStorage();
+    await target.recordCash(CashKind.capital, 5000, 'Modal kecil');
+
+    await tester.pumpWidget(StoklyApp(storage: target));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Profil'));
+    await tester.pumpAndSettle();
+
+    final profileList = find.descendant(
+      of: find.byType(ShopProfileScreen),
+      matching: find.byType(ListView),
+    );
+
+    await tester.drag(profileList, const Offset(0, -400));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ekspor data'));
+    await tester.pumpAndSettle();
+    expect(find.text('Simpan file (.json)'), findsOneWidget);
+    await tester.tap(find.text('Salin ke clipboard'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(copiedText, contains('"name": "Toko Uji"'));
+    expect(copiedText, contains('"amount": 5000'));
+    expect(find.text('Cadangan data disalin ke clipboard.'), findsOneWidget);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Impor data'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      backupJson,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Impor data'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Toko Asal'), findsOneWidget);
+    expect(find.text('Rp 25.000'), findsNWidgets(3));
   });
 
   test('migrates stock once and persists stock and cash in SQLite', () async {
@@ -312,6 +473,26 @@ void main() {
     expect(find.text('Toko Pagi'), findsOneWidget);
   });
 
+  testWidgets('swipes left and right across navigation pages', (tester) async {
+    final storage = TestStorage();
+    await tester.pumpWidget(StoklyApp(storage: storage));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Saldo kas'), findsOneWidget);
+
+    await tester.fling(find.byType(PageView), const Offset(-400, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(find.text('Stok barang'), findsOneWidget);
+
+    await tester.fling(find.byType(PageView), const Offset(-400, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(find.text('Total modal'), findsWidgets);
+
+    await tester.fling(find.byType(PageView), const Offset(400, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(find.text('Stok barang'), findsOneWidget);
+  });
+
   testWidgets('edits initial capital and refreshes dashboard totals', (
     tester,
   ) async {
@@ -355,6 +536,87 @@ void main() {
       find.descendant(of: remaining, matching: find.text('Rp 23.000')),
       findsOneWidget,
     );
+  });
+
+  testWidgets('edits expense and refreshes dashboard totals', (tester) async {
+    final storage = TestStorage();
+    await storage.recordCash(CashKind.capital, 10000, 'Modal');
+    await storage.recordCash(CashKind.expense, 2000, 'Listrik');
+    final originalDate = (await storage.cash()).first['created_at'];
+
+    await tester.pumpWidget(StoklyApp(storage: storage));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.arrow_circle_up_outlined));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Ubah pengeluaran'));
+    await tester.pumpAndSettle();
+    expect(find.text('2.000'), findsOneWidget);
+    await tester.enterText(find.byType(TextFormField), '3500');
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ).last,
+      'Listrik & air',
+    );
+    await tester.tap(find.text('Simpan'));
+    await tester.pumpAndSettle();
+
+    final expense = (await storage.cash())
+        .where((row) => row['kind'] == 'expense')
+        .single;
+    expect(expense['amount'], 3500);
+    expect(expense['created_at'], originalDate);
+    expect(find.textContaining('Listrik & air'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.space_dashboard_outlined));
+    await tester.pumpAndSettle();
+    final remaining = find.ancestor(
+      of: find.text('Sisa modal'),
+      matching: find.byType(Card),
+    );
+    expect(
+      find.descendant(of: remaining, matching: find.text('Rp 6.500')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('edits income and refreshes dashboard totals', (tester) async {
+    final storage = TestStorage();
+    await storage.recordCash(CashKind.capital, 10000, 'Modal');
+    await storage.recordCash(CashKind.income, 4000, 'Penjualan');
+    final originalDate = (await storage.cash()).first['created_at'];
+
+    await tester.pumpWidget(StoklyApp(storage: storage));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.arrow_circle_down_outlined));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Ubah penjualan'));
+    await tester.pumpAndSettle();
+    expect(find.text('4.000'), findsOneWidget);
+    await tester.enterText(find.byType(TextFormField), '7500');
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ).last,
+      'Penjualan tunai',
+    );
+    await tester.tap(find.text('Simpan'));
+    await tester.pumpAndSettle();
+
+    final income = (await storage.cash())
+        .where((row) => row['kind'] == 'income')
+        .single;
+    expect(income['amount'], 7500);
+    expect(income['created_at'], originalDate);
+    expect(find.textContaining('Penjualan tunai'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.space_dashboard_outlined));
+    await tester.pumpAndSettle();
+    expect(find.text('Rp 17.500'), findsOneWidget);
   });
 
   testWidgets('records cash categories and displays their balance', (
@@ -408,6 +670,65 @@ void main() {
     expect(find.text('Keuntungan'), findsOneWidget);
     expect(find.text('Kerugian'), findsOneWidget);
     expect(find.text('Rp 3.000'), findsOneWidget);
+  });
+
+  testWidgets('dashboard displays capital in stock items', (tester) async {
+    final storage = TestStorage();
+    await storage.writeItem(null, 'Kopi', 4, costPrice: 5000, salePrice: 8000);
+    await storage.writeItem(null, 'Gula', 2, costPrice: 10000, salePrice: 12000);
+    await storage.writeItem(null, 'Teh', 0, salePrice: 5000);
+
+    await tester.pumpWidget(StoklyApp(storage: storage));
+    await tester.pumpAndSettle();
+
+    final stockCapitalCard = find.ancestor(
+      of: find.text('Modal dalam barang'),
+      matching: find.byType(Card),
+    );
+    expect(
+      find.descendant(of: stockCapitalCard, matching: find.text('Rp 40.000')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('dashboard displays item sales report including archived items', (
+    tester,
+  ) async {
+    final storage = TestStorage();
+    await storage.writeItem(null, 'Kopi', 5, costPrice: 5000, salePrice: 8000);
+    await storage.writeItem(null, 'Gula', 2, costPrice: 10000, salePrice: 9000);
+    await storage.writeItem(null, 'Teh', 1, costPrice: 3000, salePrice: 5000);
+    await storage.recordSale(itemId: 1, quantity: 3, unitPrice: 8000);
+    await storage.recordSale(itemId: 2, quantity: 2, unitPrice: 9000);
+    await storage.setItemArchived(2, true);
+
+    await tester.pumpWidget(StoklyApp(storage: storage));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.text('Total'),
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Laporan penjualan barang'), findsOneWidget);
+    expect(find.text('Kopi'), findsOneWidget);
+    expect(find.text('3 PCS'), findsOneWidget);
+    expect(find.text('+Rp 9.000'), findsOneWidget);
+    expect(find.text('Gula'), findsOneWidget);
+    expect(find.text('Arsip'), findsOneWidget);
+    expect(find.text('2 PCS'), findsOneWidget);
+    expect(find.text('−Rp 2.000'), findsOneWidget);
+    expect(find.text('Teh'), findsOneWidget);
+    expect(find.text('0 PCS'), findsOneWidget);
+    expect(find.text('5 PCS'), findsOneWidget);
+    expect(find.text('+Rp 7.000'), findsOneWidget);
   });
 
   testWidgets(
@@ -511,7 +832,7 @@ void main() {
     await tester.tap(find.text('Simpan'));
     await tester.pumpAndSettle();
     expect(find.text('Kopi'), findsOneWidget);
-    expect(find.text('12 unit'), findsOneWidget);
+    expect(find.text('12 PCS'), findsOneWidget);
     expect(find.text('Nama'), findsOneWidget);
     expect(find.text('Harga modal'), findsOneWidget);
     expect(find.text('Harga jual'), findsOneWidget);
@@ -533,12 +854,12 @@ void main() {
     await tester.enterText(find.byType(TextFormField).last, '0');
     await tester.tap(find.text('Simpan'));
     await tester.pumpAndSettle();
-    expect(find.text('0 unit'), findsOneWidget);
+    expect(find.text('0 PCS'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await openInventory(tester, storage);
     expect(find.text('Kopi'), findsOneWidget);
-    expect(find.text('0 unit'), findsOneWidget);
+    expect(find.text('0 PCS'), findsOneWidget);
 
     await tester.tap(find.byTooltip('Hapus Kopi'));
     await tester.pumpAndSettle();
@@ -557,7 +878,7 @@ void main() {
 
     await tester.tap(find.byIcon(Icons.arrow_circle_down_outlined));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Tambah pemasukan'));
+    await tester.tap(find.byTooltip('Tambah penjualan'));
     await tester.pumpAndSettle();
 
     expect(find.text('Dari barang'), findsOneWidget);
@@ -572,7 +893,32 @@ void main() {
 
     await tester.tap(find.byIcon(Icons.inventory_outlined));
     await tester.pumpAndSettle();
-    expect(find.text('7 unit'), findsOneWidget);
+    expect(find.text('7 PCS'), findsOneWidget);
+  });
+
+  testWidgets('out-of-stock items cannot be selected for income', (
+    tester,
+  ) async {
+    final storage = TestStorage();
+    await storage.writeItem(null, 'Gula', 0, costPrice: 10000, salePrice: 12000);
+    await storage.writeItem(null, 'Kopi', 5, costPrice: 5000, salePrice: 8000);
+    await tester.pumpWidget(StoklyApp(storage: storage));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.arrow_circle_down_outlined));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Tambah penjualan'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Kopi (5 PCS)'), findsOneWidget);
+    await tester.tap(find.byType(DropdownButtonFormField<int>));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Gula (Habis)'), findsOneWidget);
+    await tester.tap(find.text('Gula (Habis)'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Gula (Habis)'), findsOneWidget);
   });
 
   testWidgets('adds a first inventory item from an expense', (tester) async {
@@ -646,7 +992,32 @@ void main() {
 
     await tester.tap(find.byIcon(Icons.inventory_outlined));
     await tester.pumpAndSettle();
-    expect(find.text('7 unit'), findsOneWidget);
+    expect(find.text('7 PCS'), findsOneWidget);
+  });
+
+  testWidgets('archives and unarchives out-of-stock items', (tester) async {
+    final storage = TestStorage();
+    await storage.writeItem(null, 'Gula', 0, costPrice: 10000, salePrice: 12000);
+    await storage.writeItem(null, 'Kopi', 5, costPrice: 5000, salePrice: 8000);
+
+    await openInventory(tester, storage);
+    expect(find.text('Gula'), findsOneWidget);
+    expect(find.byTooltip('Arsipkan Kopi'), findsNothing);
+
+    await tester.tap(find.byTooltip('Arsipkan Gula'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Gula'), findsNothing);
+    expect(find.text('Diarsipkan (1)'), findsOneWidget);
+
+    await tester.tap(find.text('Diarsipkan (1)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Gula'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Pulihkan Gula'));
+    await tester.pumpAndSettle();
+    expect(find.text('Gula'), findsOneWidget);
+    expect(find.text('Semua (2)'), findsOneWidget);
   });
 }
 
@@ -710,9 +1081,30 @@ class TestStorage extends StoklyStorage {
     required int id,
     required int amount,
     required String note,
-  }) async {
+  }) => _updateCash(id, CashKind.capital, amount, note);
+
+  @override
+  Future<void> updateIncome({
+    required int id,
+    required int amount,
+    required String note,
+  }) => _updateCash(id, CashKind.income, amount, note);
+
+  @override
+  Future<void> updateExpense({
+    required int id,
+    required int amount,
+    required String note,
+  }) => _updateCash(id, CashKind.expense, amount, note);
+
+  Future<void> _updateCash(
+    int id,
+    CashKind kind,
+    int amount,
+    String note,
+  ) async {
     final row = _cash.singleWhere(
-      (row) => row['id'] == id && row['kind'] == CashKind.capital.name,
+      (row) => row['id'] == id && row['kind'] == kind.name,
     );
     row['amount'] = amount;
     row['note'] = note;
@@ -738,6 +1130,8 @@ class TestStorage extends StoklyStorage {
         : '$summary · ${note.trim()}';
     await recordCash(CashKind.income, quantity * unitPrice, fullNote);
     _cash.last['origin'] = CashOrigin.sale.name;
+    _cash.last['item_id'] = itemId;
+    _cash.last['quantity'] = quantity;
     if (item['cost_price'] case final int unitCost) {
       _cash.last['cost_of_goods'] = quantity * unitCost;
     }
@@ -780,8 +1174,18 @@ class TestStorage extends StoklyStorage {
   }
 
   @override
-  Future<List<Map<String, Object?>>> items({bool includePhotos = true}) async =>
-      _items.values.toList();
+  Future<List<Map<String, Object?>>> items({
+    bool includePhotos = true,
+    bool includeArchived = false,
+  }) async => _items.values
+      .where((row) => includeArchived || (row['archived'] as int? ?? 0) == 0)
+      .toList();
+
+  @override
+  Future<void> setItemArchived(int id, bool archived) async {
+    final item = _items[id];
+    if (item != null) item['archived'] = archived ? 1 : 0;
+  }
 
   @override
   Future<void> writeItem(
@@ -800,11 +1204,37 @@ class TestStorage extends StoklyStorage {
       'cost_price': costPrice,
       'sale_price': salePrice,
       'photo': photo == null ? (_items[key]?['photo']) : photo.bytes,
+      'archived': _items[key]?['archived'] ?? 0,
     };
   }
 
   @override
   Future<void> deleteItem(int id) async {
     _items.remove(id);
+  }
+
+  @override
+  Future<String> exportBackupJson() async => encodeStoklyBackup(
+    profile: profile,
+    items: _items.values.toList(),
+    cash: _cash,
+  );
+
+  @override
+  Future<ShopProfile> importBackupJson(String rawJson) async {
+    final parsed = decodeStoklyBackup(rawJson);
+    profile = parsed.profile;
+    _items
+      ..clear()
+      ..addEntries([
+        for (final item in parsed.items) MapEntry(item['id'] as int, item),
+      ]);
+    _nextId = _items.isEmpty
+        ? 1
+        : _items.keys.reduce((a, b) => a > b ? a : b) + 1;
+    _cash
+      ..clear()
+      ..addAll(parsed.cash);
+    return parsed.profile;
   }
 }

@@ -40,15 +40,17 @@ class StoklyTheme {
   static const radiusXl = 26.0;
   static const addIconSize = 20.0;
 
+  static const pagePadding = EdgeInsets.symmetric(horizontal: 16);
+
   static const formDialogConstraints = BoxConstraints(
-    minWidth: 320,
-    maxWidth: 440,
+    minWidth: 340,
+    maxWidth: 560,
   );
   static const formDialogInset = EdgeInsets.symmetric(
-    horizontal: 30,
-    vertical: 24,
+    horizontal: 12,
+    vertical: 20,
   );
-  static const formDialogContent = EdgeInsets.fromLTRB(22, 16, 22, 24);
+  static const formDialogContent = EdgeInsets.fromLTRB(18, 14, 18, 20);
 
   static ThemeData light() {
     final base = ColorScheme.fromSeed(
@@ -85,7 +87,7 @@ class StoklyTheme {
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(radiusLg),
+          borderRadius: BorderRadius.circular(radiusMd),
           side: const BorderSide(color: border),
         ),
       ),
@@ -139,25 +141,25 @@ class StoklyTheme {
       navigationBarTheme: NavigationBarThemeData(
         backgroundColor: surface,
         elevation: 0,
-        height: 70,
+        height: 66,
         indicatorColor: stockBg,
         iconTheme: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
-            return const IconThemeData(color: forest, size: 24);
+            return const IconThemeData(color: forest, size: 22);
           }
-          return const IconThemeData(color: muted, size: 23);
+          return const IconThemeData(color: muted, size: 21);
         }),
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
             return const TextStyle(
               color: forest,
-              fontSize: 12,
+              fontSize: 11,
               fontWeight: FontWeight.w700,
             );
           }
           return const TextStyle(
             color: muted,
-            fontSize: 12,
+            fontSize: 11,
             fontWeight: FontWeight.w500,
           );
         }),
@@ -231,18 +233,19 @@ class StoklyHeroCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
+        decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: colors,
         ),
         borderRadius: BorderRadius.circular(StoklyTheme.radiusXl),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
         boxShadow: [
           BoxShadow(
-            color: colors.first.withValues(alpha: 0.18),
-            blurRadius: 20,
-            offset: const Offset(0, 8),
+            color: colors.first.withValues(alpha: 0.2),
+            blurRadius: 22,
+            offset: const Offset(0, 10),
           ),
         ],
       ),
@@ -258,6 +261,19 @@ class StoklyHeroCard extends StatelessWidget {
                   border: Border.all(color: ringColor, width: 22),
                 ),
                 child: const SizedBox.square(dimension: 156),
+              ),
+            ),
+          ),
+          PositionedDirectional(
+            start: -28,
+            bottom: -44,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: ringColor.withValues(alpha: 0.12),
+                ),
+                child: const SizedBox.square(dimension: 112),
               ),
             ),
           ),

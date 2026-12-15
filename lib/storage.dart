@@ -6,7 +6,7 @@ import 'package:sqflite/sqflite.dart';
 
 enum CashKind {
   capital('Modal'),
-  income('Pemasukan'),
+  income('Penjualan'),
   expense('Pengeluaran');
 
   const CashKind(this.label);
@@ -33,7 +33,7 @@ class StoklyStorage {
       return await factory.openDatabase(
         location,
         options: OpenDatabaseOptions(
-          version: 5,
+          version: 7,
           onUpgrade: (db, from, _) async {
             if (from < 2) await _createShopTable(db);
             if (from < 3) {
@@ -53,6 +53,15 @@ class StoklyStorage {
                 'ALTER TABLE cash ADD COLUMN cost_of_goods INTEGER',
               );
             }
+            if (from < 6) {
+              await db.execute(
+                'ALTER TABLE items ADD COLUMN archived INTEGER NOT NULL DEFAULT 0',
+              );
+            }
+            if (from < 7) {
+              await db.execute('ALTER TABLE cash ADD COLUMN item_id INTEGER');
+              await db.execute('ALTER TABLE cash ADD COLUMN quantity INTEGER');
+            }
           },
           onCreate: (db, _) async {
             await db.execute('''
@@ -62,7 +71,8 @@ class StoklyStorage {
                 quantity INTEGER NOT NULL CHECK (quantity >= 0),
                 cost_price INTEGER CHECK (cost_price >= 0),
                 sale_price INTEGER CHECK (sale_price >= 0),
-                photo BLOB
+                photo BLOB,
+                archived INTEGER NOT NULL DEFAULT 0
               )
             ''');
             await db.execute('''
@@ -73,7 +83,9 @@ class StoklyStorage {
                 note TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 origin TEXT,
-                cost_of_goods INTEGER
+                cost_of_goods INTEGER,
+                item_id INTEGER,
+                quantity INTEGER
               )
             ''');
             await _createShopTable(db);
@@ -149,14 +161,26 @@ class StoklyStorage {
     });
   }
 
-  Future<List<Map<String, Object?>>> items({bool includePhotos = true}) async =>
-      (await database).query(
-        'items',
-        columns: includePhotos
-            ? null
-            : ['id', 'name', 'quantity', 'cost_price', 'sale_price'],
-        orderBy: 'id',
-      );
+  Future<List<Map<String, Object?>>> items({
+    bool includePhotos = true,
+    bool includeArchived = false,
+  }) async => (await database).query(
+    'items',
+    columns: includePhotos
+        ? null
+        : ['id', 'name', 'quantity', 'cost_price', 'sale_price', 'archived'],
+    where: includeArchived ? null : 'archived = 0',
+    orderBy: 'id',
+  );
+
+  Future<void> setItemArchived(int id, bool archived) async {
+    await (await database).update(
+      'items',
+      {'archived': archived ? 1 : 0},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
 
   Future<void> writeItem(
     int? id,
@@ -196,15 +220,53 @@ class StoklyStorage {
     required int id,
     required int amount,
     required String note,
+  }) => _updateCashEntry(
+    id: id,
+    kind: CashKind.capital,
+    amount: amount,
+    note: note,
+    notFoundMessage: 'Catatan modal tidak ditemukan.',
+  );
+
+  Future<void> updateIncome({
+    required int id,
+    required int amount,
+    required String note,
+  }) => _updateCashEntry(
+    id: id,
+    kind: CashKind.income,
+    amount: amount,
+    note: note,
+    notFoundMessage: 'Catatan penjualan tidak ditemukan.',
+  );
+
+  Future<void> updateExpense({
+    required int id,
+    required int amount,
+    required String note,
+  }) => _updateCashEntry(
+    id: id,
+    kind: CashKind.expense,
+    amount: amount,
+    note: note,
+    notFoundMessage: 'Catatan pengeluaran tidak ditemukan.',
+  );
+
+  Future<void> _updateCashEntry({
+    required int id,
+    required CashKind kind,
+    required int amount,
+    required String note,
+    required String notFoundMessage,
   }) async {
     if (amount <= 0) throw ArgumentError.value(amount, 'amount');
     final updated = await (await database).update(
       'cash',
       {'amount': amount, 'note': note.trim()},
       where: 'id = ? AND kind = ?',
-      whereArgs: [id, CashKind.capital.name],
+      whereArgs: [id, kind.name],
     );
-    if (updated == 0) throw StateError('Catatan modal tidak ditemukan.');
+    if (updated == 0) throw StateError(notFoundMessage);
   }
 
   Future<void> recordSale({
@@ -255,6 +317,8 @@ class StoklyStorage {
           fullNote,
           origin: CashOrigin.sale,
           costOfGoods: costOfGoods,
+          itemId: itemId,
+          quantity: quantity,
         ),
       );
     });
@@ -275,6 +339,7 @@ class StoklyStorage {
     final total = _transactionTotal(quantity, unitCost);
     await (await database).transaction((tx) async {
       late final String name;
+      late final int targetItemId;
       if (itemId != null) {
         final rows = await tx.query(
           'items',
@@ -286,6 +351,7 @@ class StoklyStorage {
         if (rows.isEmpty) {
           throw StateError('Barang tidak ditemukan.');
         }
+        targetItemId = itemId;
         name = rows.single['name'] as String;
         final currentQty = rows.single['quantity'] as int;
         await tx.update(
@@ -304,7 +370,7 @@ class StoklyStorage {
           throw ArgumentError('Item name is required.');
         }
         name = trimmed;
-        await tx.insert('items', {
+        targetItemId = await tx.insert('items', {
           'name': name,
           'quantity': quantity,
           'photo': ?photo,
@@ -323,6 +389,8 @@ class StoklyStorage {
           total,
           fullNote,
           origin: CashOrigin.purchase,
+          itemId: targetItemId,
+          quantity: quantity,
         ),
       );
     });
@@ -340,10 +408,14 @@ class StoklyStorage {
     String note, {
     CashOrigin origin = CashOrigin.manual,
     int? costOfGoods,
+    int? itemId,
+    int? quantity,
   }) => {
     'kind': kind.name,
     'origin': origin.name,
     'cost_of_goods': ?costOfGoods,
+    'item_id': ?itemId,
+    'quantity': ?quantity,
     'amount': amount,
     'note': note,
     'created_at': DateTime.now().toUtc().toIso8601String(),
@@ -353,4 +425,236 @@ class StoklyStorage {
     final rows = await (await database).rawQuery('SELECT COUNT(*) FROM items');
     return Sqflite.firstIntValue(rows)!;
   }
+
+  /// Exports shop profile, all items (including photos & archived state), and
+  /// all cash entries as a formatted JSON backup string.
+  Future<String> exportBackupJson() async {
+    final db = await database;
+    final shopRows = await db.query('shop', limit: 1);
+    final itemRows = await db.query('items', orderBy: 'id ASC');
+    final cashRows = await db.query('cash', orderBy: 'id ASC');
+    final profile = shopRows.isEmpty
+        ? null
+        : (
+            name: shopRows.single['name'] as String,
+            category: shopRows.single['category'] as String,
+          );
+    return encodeStoklyBackup(
+      profile: profile,
+      items: itemRows,
+      cash: cashRows,
+    );
+  }
+
+  /// Validates [rawJson] and replaces all local shop, item, and cash data
+  /// atomically inside a single database transaction.
+  Future<ShopProfile> importBackupJson(String rawJson) async {
+    final parsed = decodeStoklyBackup(rawJson);
+    final db = await database;
+    await SharedPreferencesAsync().remove('inventory');
+    await db.transaction((tx) async {
+      await tx.delete('items');
+      await tx.delete('cash');
+      await tx.delete('shop');
+      await tx.insert('shop', {
+        'id': 1,
+        'name': parsed.profile.name,
+        'category': parsed.profile.category,
+      });
+      for (final item in parsed.items) {
+        await tx.insert('items', item);
+      }
+      for (final entry in parsed.cash) {
+        await tx.insert('cash', entry);
+      }
+    });
+    return parsed.profile;
+  }
+}
+
+/// Encodes shop profile, items, and cash records into a versioned JSON backup.
+String encodeStoklyBackup({
+  required ShopProfile? profile,
+  required List<Map<String, Object?>> items,
+  required List<Map<String, Object?>> cash,
+}) {
+  return const JsonEncoder.withIndent('  ').convert({
+    'app': 'stokly',
+    'version': 1,
+    'exportedAt': DateTime.now().toUtc().toIso8601String(),
+    'shop': profile == null
+        ? null
+        : {'name': profile.name, 'category': profile.category},
+    'items': [
+      for (final row in items)
+        {
+          'id': row['id'],
+          'name': row['name'],
+          'quantity': row['quantity'],
+          'cost_price': row['cost_price'],
+          'sale_price': row['sale_price'],
+          'photo': switch (row['photo']) {
+            final Uint8List bytes => base64Encode(bytes),
+            _ => null,
+          },
+          'archived': row['archived'] ?? 0,
+        },
+    ],
+    'cash': [
+      for (final row in cash)
+        {
+          'id': row['id'],
+          'kind': row['kind'],
+          'origin': row['origin'],
+          'cost_of_goods': row['cost_of_goods'],
+          'item_id': row['item_id'],
+          'quantity': row['quantity'],
+          'amount': row['amount'],
+          'note': row['note'],
+          'created_at': row['created_at'],
+        },
+    ],
+  });
+}
+
+/// Validates and decodes a versioned Stokly JSON backup string.
+({
+  ShopProfile profile,
+  List<Map<String, Object?>> items,
+  List<Map<String, Object?>> cash,
+})
+decodeStoklyBackup(String rawJson) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(rawJson);
+  } catch (_) {
+    throw const FormatException('File bukan format JSON yang valid.');
+  }
+  if (decoded is! Map<String, dynamic> ||
+      decoded['app'] != 'stokly' ||
+      decoded['version'] != 1) {
+    throw const FormatException('Format cadangan Stokly tidak dikenali.');
+  }
+
+  final shopMap = decoded['shop'];
+  if (shopMap is! Map<String, dynamic>) {
+    throw const FormatException('Data profil toko tidak ditemukan di cadangan.');
+  }
+  final shopName = (shopMap['name'] is String)
+      ? (shopMap['name'] as String).trim()
+      : '';
+  final shopCategory = (shopMap['category'] is String)
+      ? (shopMap['category'] as String).trim()
+      : '';
+  if (shopName.isEmpty || shopCategory.isEmpty) {
+    throw const FormatException('Nama atau kategori toko tidak valid.');
+  }
+
+  final rawItems = decoded['items'];
+  final rawCash = decoded['cash'];
+  if (rawItems is! List || rawCash is! List) {
+    throw const FormatException('Struktur data barang atau kas tidak valid.');
+  }
+
+  final items = <Map<String, Object?>>[];
+  final seenItemIds = <int>{};
+  for (final entry in rawItems) {
+    if (entry is! Map<String, dynamic>) {
+      throw const FormatException('Data barang tidak valid.');
+    }
+    final id = entry['id'];
+    final name = entry['name'];
+    final quantity = entry['quantity'];
+    final costPrice = entry['cost_price'];
+    final salePrice = entry['sale_price'];
+    final photoRaw = entry['photo'];
+    final archivedRaw = entry['archived'] ?? 0;
+
+    if (id is! int ||
+        !seenItemIds.add(id) ||
+        name is! String ||
+        name.trim().isEmpty ||
+        quantity is! int ||
+        quantity < 0 ||
+        (costPrice != null && (costPrice is! int || costPrice < 0)) ||
+        (salePrice != null && (salePrice is! int || salePrice < 0)) ||
+        (archivedRaw is! int || (archivedRaw != 0 && archivedRaw != 1))) {
+      throw const FormatException('Data barang tidak valid.');
+    }
+
+    Uint8List? photoBytes;
+    if (photoRaw != null) {
+      if (photoRaw is! String) {
+        throw const FormatException('Data foto barang tidak valid.');
+      }
+      try {
+        photoBytes = base64Decode(photoRaw);
+      } catch (_) {
+        throw const FormatException('Data foto barang tidak valid.');
+      }
+    }
+
+    items.add({
+      'id': id,
+      'name': name.trim(),
+      'quantity': quantity,
+      'cost_price': costPrice,
+      'sale_price': salePrice,
+      'photo': photoBytes,
+      'archived': archivedRaw,
+    });
+  }
+
+  const validKinds = {'capital', 'income', 'expense'};
+  const validOrigins = {'manual', 'sale', 'purchase'};
+  final cash = <Map<String, Object?>>[];
+  final seenCashIds = <int>{};
+  for (final entry in rawCash) {
+    if (entry is! Map<String, dynamic>) {
+      throw const FormatException('Data transaksi kas tidak valid.');
+    }
+    final id = entry['id'];
+    final kind = entry['kind'];
+    final origin = entry['origin'];
+    final costOfGoods = entry['cost_of_goods'];
+    final itemId = entry['item_id'];
+    final quantity = entry['quantity'];
+    final amount = entry['amount'];
+    final note = entry['note'];
+    final createdAt = entry['created_at'];
+
+    if (id is! int ||
+        !seenCashIds.add(id) ||
+        kind is! String ||
+        !validKinds.contains(kind) ||
+        (origin != null && (origin is! String || !validOrigins.contains(origin))) ||
+        (costOfGoods != null && (costOfGoods is! int || costOfGoods < 0)) ||
+        (itemId != null && itemId is! int) ||
+        (quantity != null && (quantity is! int || quantity <= 0)) ||
+        amount is! int ||
+        amount <= 0 ||
+        note is! String ||
+        createdAt is! String ||
+        DateTime.tryParse(createdAt) == null) {
+      throw const FormatException('Data transaksi kas tidak valid.');
+    }
+
+    cash.add({
+      'id': id,
+      'kind': kind,
+      'origin': origin,
+      'cost_of_goods': costOfGoods,
+      'item_id': itemId,
+      'quantity': quantity,
+      'amount': amount,
+      'note': note,
+      'created_at': createdAt,
+    });
+  }
+
+  return (
+    profile: (name: shopName, category: shopCategory),
+    items: items,
+    cash: cash,
+  );
 }

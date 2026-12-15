@@ -63,7 +63,7 @@ class _StoklyTextScaler extends TextScaler {
   final TextScaler systemScaler;
 
   @override
-  double scale(double fontSize) => systemScaler.scale(fontSize) * 0.85;
+  double scale(double fontSize) => systemScaler.scale(fontSize) * 0.93;
 
   @override
   double get textScaleFactor => scale(14) / 14;
@@ -89,8 +89,32 @@ class StoklyHome extends StatefulWidget {
 
 class _StoklyHomeState extends State<StoklyHome> {
   late final _storage = widget.storage ?? StoklyStorage();
+  final _pageController = PageController();
   int _page = 0;
+  int _refreshVersion = 0;
   late Future<ShopProfile?> _shop = _storage.shop();
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  void _selectPage(int index) {
+    if (!_pageController.hasClients) {
+      setState(() => _page = index);
+      return;
+    }
+    if ((index - _page).abs() <= 1) {
+      _pageController.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+      );
+    } else {
+      _pageController.jumpToPage(index);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -130,32 +154,61 @@ class _StoklyHomeState extends State<StoklyHome> {
 
   Widget _dashboard(ShopProfile profile) {
     return Scaffold(
-      body: _page == 1
-          ? InventoryScreen(storage: _storage)
-          : CashScreen(
-              key: ValueKey(_page),
+      body: PageView.builder(
+        controller: _pageController,
+        itemCount: 5,
+        onPageChanged: (index) => setState(() {
+          _page = index;
+          _refreshVersion++;
+        }),
+        itemBuilder: (context, index) {
+          if (index == 1) {
+            return InventoryScreen(
               storage: _storage,
-              profile: profile,
-              onProfile: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => ShopProfileScreen(
-                      profile: profile,
-                      storage: _storage,
-                      lock: widget.lock,
-                      onReset: () => setState(() {
+              refreshVersion: _refreshVersion,
+            );
+          }
+          return CashScreen(
+            key: ValueKey(index),
+            storage: _storage,
+            profile: profile,
+            refreshVersion: _refreshVersion,
+            onProfile: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ShopProfileScreen(
+                    profile: profile,
+                    storage: _storage,
+                    lock: widget.lock,
+                    onReset: () {
+                      setState(() {
                         _page = 0;
+                        _refreshVersion++;
                         _shop = Future.value(null);
-                      }),
-                      onSaved: (profile) => setState(() {
+                      });
+                    },
+                    onSaved: (profile) => setState(() {
+                      _refreshVersion++;
+                      _shop = Future.value(profile);
+                    }),
+                    onImported: (profile) {
+                      setState(() {
+                        _page = 0;
+                        _refreshVersion++;
                         _shop = Future.value(profile);
-                      }),
-                    ),
+                      });
+                      if (_pageController.hasClients) {
+                        _pageController.jumpToPage(0);
+                      }
+                    },
                   ),
-                );
-              },
-              kind: _page == 0 ? null : CashKind.values[_page - 2],
-            ),
+                ),
+              );
+            },
+            kind: index == 0 ? null : CashKind.values[index - 2],
+          );
+        },
+      ),
       bottomNavigationBar: Container(
         decoration: const BoxDecoration(
           color: StoklyTheme.surface,
@@ -163,8 +216,8 @@ class _StoklyHomeState extends State<StoklyHome> {
         ),
         child: NavigationBar(
           selectedIndex: _page,
-          labelBehavior: NavigationDestinationLabelBehavior.onlyShowSelected,
-          onDestinationSelected: (index) => setState(() => _page = index),
+          labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+          onDestinationSelected: _selectPage,
           destinations: const [
             NavigationDestination(
               icon: Icon(Icons.space_dashboard_outlined),
@@ -184,7 +237,7 @@ class _StoklyHomeState extends State<StoklyHome> {
             NavigationDestination(
               icon: Icon(Icons.arrow_circle_down_outlined),
               selectedIcon: Icon(Icons.arrow_circle_down_rounded),
-              label: 'Pemasukan',
+              label: 'Penjualan',
             ),
             NavigationDestination(
               icon: Icon(Icons.arrow_circle_up_outlined),
@@ -206,6 +259,7 @@ class StockItem {
     this.costPrice,
     this.salePrice,
     this.photo,
+    this.archived = false,
   });
 
   final int? id;
@@ -214,14 +268,20 @@ class StockItem {
   final int? costPrice;
   final int? salePrice;
   final Uint8List? photo;
+  final bool archived;
 }
 
-enum _StockFilter { all, low, empty }
+enum _StockFilter { all, low, empty, archived }
 
 class InventoryScreen extends StatefulWidget {
-  const InventoryScreen({super.key, required this.storage});
+  const InventoryScreen({
+    super.key,
+    required this.storage,
+    this.refreshVersion = 0,
+  });
 
   final StoklyStorage storage;
+  final int refreshVersion;
 
   @override
   State<InventoryScreen> createState() => _InventoryScreenState();
@@ -242,6 +302,14 @@ class _InventoryScreenState extends State<InventoryScreen> {
   }
 
   @override
+  void didUpdateWidget(InventoryScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.refreshVersion != oldWidget.refreshVersion) {
+      _load();
+    }
+  }
+
+  @override
   void dispose() {
     _search.dispose();
     super.dispose();
@@ -257,7 +325,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
   }
 
   Future<List<StockItem>> _readItems() async => [
-    for (final row in await widget.storage.items())
+    for (final row in await widget.storage.items(includeArchived: true))
       StockItem(
         row['name'] as String,
         row['quantity'] as int,
@@ -265,6 +333,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
         costPrice: row['cost_price'] as int?,
         salePrice: row['sale_price'] as int?,
         photo: row['photo'] as Uint8List?,
+        archived: (row['archived'] as int? ?? 0) == 1,
       ),
   ];
 
@@ -342,12 +411,32 @@ class _InventoryScreenState extends State<InventoryScreen> {
     await _save(() => widget.storage.deleteItem(item.id!));
   }
 
+  Future<void> _toggleArchive(StockItem item) async {
+    final nextArchived = !item.archived;
+    await _save(() => widget.storage.setItemArchived(item.id!, nextArchived));
+    if (!mounted) return;
+    if (!nextArchived &&
+        _filter == _StockFilter.archived &&
+        (_items?.every((entry) => !entry.archived) ?? true)) {
+      setState(() => _filter = _StockFilter.all);
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          nextArchived
+              ? '${item.name} diarsipkan.'
+              : '${item.name} dipulihkan dari arsip.',
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final items = _items;
     return Scaffold(
       appBar: AppBar(
-        titleSpacing: 20,
+        titleSpacing: 16,
         title: const Text('Barang'),
         bottom: _saving
             ? const PreferredSize(
@@ -400,11 +489,17 @@ class _InventoryScreenState extends State<InventoryScreen> {
   }
 
   Widget _buildInventory(List<StockItem> items) {
-    final totalUnits = items.fold<int>(0, (sum, item) => sum + item.quantity);
-    final lowCount = items
+    final activeItems = items.where((item) => !item.archived).toList();
+    final archivedCount = items.length - activeItems.length;
+    final totalUnits = activeItems.fold<int>(
+      0,
+      (sum, item) => sum + item.quantity,
+    );
+    final lowCount = activeItems
         .where((item) => item.quantity > 0 && item.quantity <= 5)
         .length;
-    final emptyCount = items.where((item) => item.quantity == 0).length;
+    final emptyCount = activeItems.where((item) => item.quantity == 0).length;
+    final showArchiveAction = emptyCount > 0 || archivedCount > 0;
 
     final query = _query.trim().toLowerCase();
     final filtered = items.where((item) {
@@ -412,9 +507,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
         return false;
       }
       return switch (_filter) {
-        _StockFilter.all => true,
-        _StockFilter.low => item.quantity > 0 && item.quantity <= 5,
-        _StockFilter.empty => item.quantity == 0,
+        _StockFilter.all => !item.archived,
+        _StockFilter.low =>
+          !item.archived && item.quantity > 0 && item.quantity <= 5,
+        _StockFilter.empty => !item.archived && item.quantity == 0,
+        _StockFilter.archived => item.archived,
       };
     }).toList();
 
@@ -424,9 +521,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
         child: CustomScrollView(
           slivers: [
             SliverPadding(
-              padding: const EdgeInsets.fromLTRB(20, 8, 20, 14),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
               sliver: SliverToBoxAdapter(
                 child: StoklyHeroCard(
+                  padding: const EdgeInsets.all(20),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -445,7 +543,12 @@ class _InventoryScreenState extends State<InventoryScreen> {
                         runSpacing: 8,
                         children: [
                           _HeroPill(
-                            label: '$totalUnits total unit',
+                            label: '${activeItems.length} jenis',
+                            color: Colors.white.withValues(alpha: 0.16),
+                            textColor: Colors.white,
+                          ),
+                          _HeroPill(
+                            label: '$totalUnits total PCS',
                             color: Colors.white.withValues(alpha: 0.16),
                             textColor: Colors.white,
                           ),
@@ -503,7 +606,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                         child: Row(
                           children: [
                             _FilterChip(
-                              label: 'Semua (${items.length})',
+                              label: 'Semua (${activeItems.length})',
                               selected: _filter == _StockFilter.all,
                               onTap: () =>
                                   setState(() => _filter = _StockFilter.all),
@@ -522,6 +625,17 @@ class _InventoryScreenState extends State<InventoryScreen> {
                               onTap: () =>
                                   setState(() => _filter = _StockFilter.empty),
                             ),
+                            if (archivedCount > 0 ||
+                                _filter == _StockFilter.archived) ...[
+                              const SizedBox(width: 8),
+                              _FilterChip(
+                                label: 'Diarsipkan ($archivedCount)',
+                                selected: _filter == _StockFilter.archived,
+                                onTap: () => setState(
+                                  () => _filter = _StockFilter.archived,
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -613,20 +727,29 @@ class _InventoryScreenState extends State<InventoryScreen> {
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 96),
                 sliver: SliverMainAxisGroup(
                   slivers: [
-                    const SliverToBoxAdapter(child: _StockTableHeader()),
+                    SliverToBoxAdapter(
+                      child: _StockTableHeader(
+                        showArchiveAction: showArchiveAction,
+                      ),
+                    ),
                     SliverList.builder(
                       itemCount: filtered.length,
                       itemBuilder: (context, index) {
                         final item = filtered[index];
                         return _StockTableRow(
                           item: item,
+                          showArchiveAction: showArchiveAction,
                           onTap: _saving ? null : () => _edit(item),
+                          onArchive: _saving ? null : () => _toggleArchive(item),
                           onDelete: _saving ? null : () => _remove(item),
                         );
                       },
                     ),
                     SliverToBoxAdapter(
-                      child: _StockTableTotal(items: filtered),
+                      child: _StockTableTotal(
+                        items: filtered,
+                        showArchiveAction: showArchiveAction,
+                      ),
                     ),
                   ],
                 ),
@@ -711,14 +834,17 @@ class _FilterChip extends StatelessWidget {
 }
 
 class _StockTableHeader extends StatelessWidget {
-  const _StockTableHeader();
+  const _StockTableHeader({required this.showArchiveAction});
+
+  final bool showArchiveAction;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         color: StoklyTheme.stockBg,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
+        border: Border.all(color: StoklyTheme.border),
       ),
       child: DefaultTextStyle(
         style: const TextStyle(
@@ -727,6 +853,7 @@ class _StockTableHeader extends StatelessWidget {
           fontWeight: FontWeight.w700,
         ),
         child: _StockTableColumns(
+          showArchiveAction: showArchiveAction,
           name: _heading('Nama'),
           cost: _heading('Harga modal', align: TextAlign.end),
           sale: _heading('Harga jual', align: TextAlign.end),
@@ -743,6 +870,7 @@ class _StockTableHeader extends StatelessWidget {
 
 class _StockTableColumns extends StatelessWidget {
   const _StockTableColumns({
+    required this.showArchiveAction,
     required this.name,
     required this.cost,
     required this.sale,
@@ -750,6 +878,7 @@ class _StockTableColumns extends StatelessWidget {
     required this.action,
   });
 
+  final bool showArchiveAction;
   final Widget name;
   final Widget cost;
   final Widget sale;
@@ -769,7 +898,7 @@ class _StockTableColumns extends StatelessWidget {
           Expanded(flex: 25, child: sale),
           const SizedBox(width: 4),
           Expanded(flex: 16, child: stock),
-          SizedBox(width: 44, child: action),
+          SizedBox(width: showArchiveAction ? 72 : 44, child: action),
         ],
       ),
     );
@@ -777,9 +906,13 @@ class _StockTableColumns extends StatelessWidget {
 }
 
 class _StockTableTotal extends StatelessWidget {
-  const _StockTableTotal({required this.items});
+  const _StockTableTotal({
+    required this.items,
+    required this.showArchiveAction,
+  });
 
   final List<StockItem> items;
+  final bool showArchiveAction;
 
   @override
   Widget build(BuildContext context) {
@@ -815,14 +948,21 @@ class _StockTableTotal extends StatelessWidget {
           decoration: const BoxDecoration(
             color: StoklyTheme.stockBg,
             borderRadius: BorderRadius.vertical(bottom: Radius.circular(14)),
+            border: Border(
+              left: BorderSide(color: StoklyTheme.border),
+              right: BorderSide(color: StoklyTheme.border),
+              bottom: BorderSide(color: StoklyTheme.border),
+            ),
           ),
           child: DefaultTextStyle(
             style: const TextStyle(
               color: StoklyTheme.forest,
               fontSize: 12,
               fontWeight: FontWeight.w800,
+              fontFeatures: [FontFeature.tabularFigures()],
             ),
             child: _StockTableColumns(
+              showArchiveAction: showArchiveAction,
               name: const Text('Total'),
               cost: Text(
                 missingCost ? '—' : rupiah(cost),
@@ -834,7 +974,7 @@ class _StockTableTotal extends StatelessWidget {
               ),
               stock: Text(
                 units.toString(),
-                semanticsLabel: '$units unit',
+                semanticsLabel: '$units PCS',
                 textAlign: TextAlign.end,
               ),
               action: const SizedBox.shrink(),
@@ -843,10 +983,27 @@ class _StockTableTotal extends StatelessWidget {
         ),
         if (missingCost || missingSale)
           Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text(
-              'Total harga tersedia setelah harga semua barang yang punya stok diisi.',
-              style: Theme.of(context).textTheme.bodySmall,
+            padding: const EdgeInsets.only(top: 10),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: StoklyTheme.surface,
+                borderRadius: BorderRadius.circular(StoklyTheme.radiusSm),
+                border: Border.all(color: StoklyTheme.border),
+              ),
+              child: const Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.info_outline, size: 16, color: StoklyTheme.muted),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Total harga tersedia setelah harga semua barang yang punya stok diisi.',
+                      style: TextStyle(color: StoklyTheme.muted, fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
       ],
@@ -857,12 +1014,16 @@ class _StockTableTotal extends StatelessWidget {
 class _StockTableRow extends StatelessWidget {
   const _StockTableRow({
     required this.item,
+    required this.showArchiveAction,
     required this.onTap,
+    required this.onArchive,
     required this.onDelete,
   });
 
   final StockItem item;
+  final bool showArchiveAction;
   final VoidCallback? onTap;
+  final VoidCallback? onArchive;
   final VoidCallback? onDelete;
 
   @override
@@ -879,20 +1040,27 @@ class _StockTableRow extends StatelessWidget {
         onTap: onTap,
         child: DecoratedBox(
           decoration: const BoxDecoration(
-            border: Border(bottom: BorderSide(color: StoklyTheme.border)),
+            border: Border(
+              left: BorderSide(color: StoklyTheme.border),
+              right: BorderSide(color: StoklyTheme.border),
+              bottom: BorderSide(color: StoklyTheme.border),
+            ),
           ),
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
+            padding: const EdgeInsets.symmetric(vertical: 8),
             child: _StockTableColumns(
+              showArchiveAction: showArchiveAction,
               name: Row(
                 children: [
                   if (item.photo != null) ...[
-                    StockPhotoThumbnail(photo: item.photo, size: 24),
-                    const SizedBox(width: 5),
+                    StockPhotoThumbnail(photo: item.photo, size: 28),
+                    const SizedBox(width: 8),
                   ],
                   Expanded(
                     child: Text(
                       item.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: StoklyTheme.ink,
                         fontSize: 13,
@@ -905,23 +1073,58 @@ class _StockTableRow extends StatelessWidget {
               cost: _price(item.costPrice),
               sale: _price(item.salePrice),
               stock: Text(
-                '${item.quantity} unit',
+                '${item.quantity} PCS',
                 textAlign: TextAlign.end,
                 style: TextStyle(
                   color: stockColor,
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
-              action: IconButton(
-                tooltip: 'Hapus ${item.name}',
-                onPressed: onDelete,
-                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                icon: const Icon(
-                  Icons.delete_outline,
-                  color: StoklyTheme.muted,
-                  size: 18,
-                ),
+              action: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  if (item.quantity == 0 || item.archived)
+                    IconButton(
+                      tooltip: item.archived
+                          ? 'Pulihkan ${item.name}'
+                          : 'Arsipkan ${item.name}',
+                      onPressed: onArchive,
+                      padding: EdgeInsets.zero,
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      constraints: const BoxConstraints(
+                        minWidth: 34,
+                        minHeight: 40,
+                      ),
+                      icon: Icon(
+                        item.archived
+                            ? Icons.unarchive_outlined
+                            : Icons.archive_outlined,
+                        color: StoklyTheme.forest,
+                        size: 18,
+                      ),
+                    ),
+                  IconButton(
+                    tooltip: 'Hapus ${item.name}',
+                    onPressed: onDelete,
+                    padding: EdgeInsets.zero,
+                    style: IconButton.styleFrom(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    constraints: BoxConstraints(
+                      minWidth: showArchiveAction ? 34 : 44,
+                      minHeight: 40,
+                    ),
+                    icon: const Icon(
+                      Icons.delete_outline,
+                      color: StoklyTheme.muted,
+                      size: 18,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -933,7 +1136,11 @@ class _StockTableRow extends StatelessWidget {
   Widget _price(int? value) => Text(
     value == null ? '—' : rupiah(BigInt.from(value)),
     textAlign: TextAlign.end,
-    style: const TextStyle(color: StoklyTheme.ink, fontSize: 12),
+    style: const TextStyle(
+      color: StoklyTheme.ink,
+      fontSize: 12,
+      fontFeatures: [FontFeature.tabularFigures()],
+    ),
   );
 }
 
