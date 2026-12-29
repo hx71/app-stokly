@@ -17,6 +17,20 @@ class AppLock extends ChangeNotifier {
     ),
   );
   static final pinPattern = RegExp(r'^[0-9]{6}$');
+  static int _externalActivityDepth = 0;
+
+  /// Whether an in-app external activity (e.g., photo or file picker) is open.
+  static bool get isExternalActivityActive => _externalActivityDepth > 0;
+
+  /// Runs [action] without triggering lifecycle auto-lock while an OS picker is open.
+  static Future<T> runExternalActivity<T>(Future<T> Function() action) async {
+    _externalActivityDepth++;
+    try {
+      return await action();
+    } finally {
+      _externalActivityDepth--;
+    }
+  }
 
   Map<String, dynamic>? _record;
   bool ready = false;
@@ -150,6 +164,10 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (AppLock.isExternalActivityActive) {
+      if (_covered) setState(() => _covered = false);
+      return;
+    }
     final covered = state != AppLifecycleState.resumed && widget.lock.enabled;
     if (covered != _covered) setState(() => _covered = covered);
     if (state == AppLifecycleState.hidden ||

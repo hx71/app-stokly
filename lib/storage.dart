@@ -197,12 +197,40 @@ class StoklyStorage {
       'cost_price': ?costPrice,
       'sale_price': ?salePrice,
       if (photo != null) 'photo': photo.bytes,
+      if (id != null && quantity > 0) 'archived': 0,
     };
     if (id == null) {
       await db.insert('items', values);
     } else {
       await db.update('items', values, where: 'id = ?', whereArgs: [id]);
     }
+  }
+
+  Future<({int salesCount, int purchaseCount})> itemTransactionCounts(
+    int itemId,
+  ) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT origin, COUNT(*) AS cnt
+      FROM cash
+      WHERE item_id = ?
+      GROUP BY origin
+      ''',
+      [itemId],
+    );
+    var sales = 0;
+    var purchases = 0;
+    for (final row in rows) {
+      final count = (row['cnt'] as int?) ?? 0;
+      final origin = row['origin'] as String?;
+      if (origin == CashOrigin.sale.name) {
+        sales = count;
+      } else if (origin == CashOrigin.purchase.name) {
+        purchases = count;
+      }
+    }
+    return (salesCount: sales, purchaseCount: purchases);
   }
 
   Future<void> deleteItem(int id) async {
@@ -267,6 +295,207 @@ class StoklyStorage {
       whereArgs: [id, kind.name],
     );
     if (updated == 0) throw StateError(notFoundMessage);
+  }
+
+  Future<void> updateSale({
+    required int id,
+    required int quantity,
+    required int unitPrice,
+    String note = '',
+  }) async {
+    if (quantity <= 0 || unitPrice <= 0) {
+      throw ArgumentError('Quantity and unitPrice must be positive.');
+    }
+    await (await database).transaction((tx) async {
+      final cashRows = await tx.query(
+        'cash',
+        where: 'id = ? AND kind = ? AND origin = ?',
+        whereArgs: [id, CashKind.income.name, CashOrigin.sale.name],
+        limit: 1,
+      );
+      if (cashRows.isEmpty) {
+        throw StateError('Catatan penjualan tidak ditemukan.');
+      }
+      final entry = cashRows.single;
+      final itemId = entry['item_id'] as int?;
+      final oldQty = entry['quantity'] as int?;
+      if (itemId == null || oldQty == null || oldQty <= 0) {
+        throw StateError('Transaksi penjualan tidak terhubung ke barang.');
+      }
+      final itemRows = await tx.query(
+        'items',
+        columns: ['name', 'quantity', 'cost_price'],
+        where: 'id = ?',
+        whereArgs: [itemId],
+        limit: 1,
+      );
+      if (itemRows.isEmpty) {
+        throw StateError('Barang tidak ditemukan.');
+      }
+      final name = itemRows.single['name'] as String;
+      final currentQty = itemRows.single['quantity'] as int;
+      final availableQty = currentQty + oldQty;
+      if (availableQty < quantity) {
+        throw StateError('Stok $name tidak mencukupi (tersedia $availableQty PCS).');
+      }
+      final nextItemQty = availableQty - quantity;
+      final total = _transactionTotal(quantity, unitPrice);
+      final oldCostOfGoods = entry['cost_of_goods'] as int?;
+      final int? unitCost = oldCostOfGoods != null
+          ? oldCostOfGoods ~/ oldQty
+          : itemRows.single['cost_price'] as int?;
+      final costOfGoods = unitCost == null
+          ? null
+          : _transactionTotal(quantity, unitCost);
+      await tx.update(
+        'items',
+        {
+          'quantity': nextItemQty,
+          if (nextItemQty > 0) 'archived': 0,
+        },
+        where: 'id = ?',
+        whereArgs: [itemId],
+      );
+      final summary = '${quantity}x $name';
+      final fullNote = note.trim().isEmpty
+          ? summary
+          : '$summary · ${note.trim()}';
+      await tx.update(
+        'cash',
+        {
+          'amount': total,
+          'quantity': quantity,
+          'cost_of_goods': costOfGoods,
+          'note': fullNote,
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    });
+  }
+
+  Future<void> updatePurchase({
+    required int id,
+    required int quantity,
+    required int unitCost,
+    String note = '',
+  }) async {
+    if (quantity <= 0 || unitCost <= 0) {
+      throw ArgumentError('Quantity and unitCost must be positive.');
+    }
+    await (await database).transaction((tx) async {
+      final cashRows = await tx.query(
+        'cash',
+        where: 'id = ? AND kind = ? AND origin = ?',
+        whereArgs: [id, CashKind.expense.name, CashOrigin.purchase.name],
+        limit: 1,
+      );
+      if (cashRows.isEmpty) {
+        throw StateError('Catatan pengeluaran tidak ditemukan.');
+      }
+      final entry = cashRows.single;
+      final itemId = entry['item_id'] as int?;
+      final oldQty = entry['quantity'] as int?;
+      if (itemId == null || oldQty == null || oldQty <= 0) {
+        throw StateError('Transaksi pembelian tidak terhubung ke barang.');
+      }
+      final itemRows = await tx.query(
+        'items',
+        columns: ['name', 'quantity'],
+        where: 'id = ?',
+        whereArgs: [itemId],
+        limit: 1,
+      );
+      if (itemRows.isEmpty) {
+        throw StateError('Barang tidak ditemukan.');
+      }
+      final name = itemRows.single['name'] as String;
+      final currentQty = itemRows.single['quantity'] as int;
+      final nextItemQty = currentQty + (quantity - oldQty);
+      if (nextItemQty < 0) {
+        throw StateError(
+          'Stok $name saat ini ($currentQty PCS) tidak cukup untuk mengurangi jumlah pembelian.',
+        );
+      }
+      final total = _transactionTotal(quantity, unitCost);
+      await tx.update(
+        'items',
+        {
+          'quantity': nextItemQty,
+          if (nextItemQty > 0) 'archived': 0,
+        },
+        where: 'id = ?',
+        whereArgs: [itemId],
+      );
+      final summary = '${quantity}x $name';
+      final fullNote = note.trim().isEmpty
+          ? summary
+          : '$summary · ${note.trim()}';
+      await tx.update(
+        'cash',
+        {
+          'amount': total,
+          'quantity': quantity,
+          'note': fullNote,
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    });
+  }
+
+  Future<void> deleteCash(int id, {bool adjustStock = true}) async {
+    await (await database).transaction((tx) async {
+      final rows = await tx.query(
+        'cash',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError('Transaksi tidak ditemukan.');
+      }
+      final row = rows.single;
+      final origin = row['origin'] as String?;
+      final itemId = row['item_id'] as int?;
+      final qty = row['quantity'] as int?;
+
+      if (adjustStock && itemId != null && qty != null && qty > 0) {
+        final itemRows = await tx.query(
+          'items',
+          columns: ['name', 'quantity'],
+          where: 'id = ?',
+          whereArgs: [itemId],
+          limit: 1,
+        );
+        if (itemRows.isNotEmpty) {
+          final name = itemRows.single['name'] as String;
+          final currentQty = itemRows.single['quantity'] as int;
+          if (origin == CashOrigin.sale.name) {
+            await tx.update(
+              'items',
+              {'quantity': currentQty + qty, 'archived': 0},
+              where: 'id = ?',
+              whereArgs: [itemId],
+            );
+          } else if (origin == CashOrigin.purchase.name) {
+            if (currentQty < qty) {
+              throw StateError(
+                'Stok $name saat ini ($currentQty PCS) kurang dari jumlah pembelian ($qty PCS).',
+              );
+            }
+            await tx.update(
+              'items',
+              {'quantity': currentQty - qty},
+              where: 'id = ?',
+              whereArgs: [itemId],
+            );
+          }
+        }
+      }
+
+      await tx.delete('cash', where: 'id = ?', whereArgs: [id]);
+    });
   }
 
   Future<void> recordSale({
@@ -343,7 +572,7 @@ class StoklyStorage {
       if (itemId != null) {
         final rows = await tx.query(
           'items',
-          columns: ['name', 'quantity'],
+          columns: ['name', 'quantity', 'cost_price'],
           where: 'id = ?',
           whereArgs: [itemId],
           limit: 1,
@@ -354,12 +583,21 @@ class StoklyStorage {
         targetItemId = itemId;
         name = rows.single['name'] as String;
         final currentQty = rows.single['quantity'] as int;
+        final currentCost = rows.single['cost_price'] as int?;
+        final nextQty = currentQty + quantity;
+        final nextCost = weightedAverageCost(
+          currentQuantity: currentQty,
+          currentCost: currentCost,
+          addedQuantity: quantity,
+          addedUnitCost: unitCost,
+        );
         await tx.update(
           'items',
           {
-            'quantity': currentQty + quantity,
-            'cost_price': unitCost,
+            'quantity': nextQty,
+            'cost_price': nextCost,
             'sale_price': ?salePrice,
+            'archived': 0,
           },
           where: 'id = ?',
           whereArgs: [itemId],
@@ -426,9 +664,8 @@ class StoklyStorage {
     return Sqflite.firstIntValue(rows)!;
   }
 
-  /// Exports shop profile, all items (including photos & archived state), and
-  /// all cash entries as a formatted JSON backup string.
-  Future<String> exportBackupJson() async {
+  /// Exports shop profile, all items, and all cash entries alongside their counts.
+  Future<({String json, int itemCount, int cashCount})> exportBackup() async {
     final db = await database;
     final shopRows = await db.query('shop', limit: 1);
     final itemRows = await db.query('items', orderBy: 'id ASC');
@@ -439,12 +676,17 @@ class StoklyStorage {
             name: shopRows.single['name'] as String,
             category: shopRows.single['category'] as String,
           );
-    return encodeStoklyBackup(
+    final json = encodeStoklyBackup(
       profile: profile,
       items: itemRows,
       cash: cashRows,
     );
+    return (json: json, itemCount: itemRows.length, cashCount: cashRows.length);
   }
+
+  /// Exports shop profile, all items (including photos & archived state), and
+  /// all cash entries as a formatted JSON backup string.
+  Future<String> exportBackupJson() async => (await exportBackup()).json;
 
   /// Validates [rawJson] and replaces all local shop, item, and cash data
   /// atomically inside a single database transaction.
@@ -470,6 +712,21 @@ class StoklyStorage {
     });
     return parsed.profile;
   }
+}
+
+/// Computes rounded weighted-average unit cost when restocking an existing item.
+int weightedAverageCost({
+  required int currentQuantity,
+  required int? currentCost,
+  required int addedQuantity,
+  required int addedUnitCost,
+}) {
+  if (currentQuantity <= 0 || currentCost == null) return addedUnitCost;
+  final totalQty = BigInt.from(currentQuantity) + BigInt.from(addedQuantity);
+  final totalCost =
+      BigInt.from(currentQuantity) * BigInt.from(currentCost) +
+      BigInt.from(addedQuantity) * BigInt.from(addedUnitCost);
+  return ((totalCost + totalQty ~/ BigInt.two) ~/ totalQty).toInt();
 }
 
 /// Encodes shop profile, items, and cash records into a versioned JSON backup.

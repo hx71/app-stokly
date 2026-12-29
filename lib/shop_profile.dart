@@ -33,6 +33,7 @@ class ShopProfileScreen extends StatefulWidget {
 
 class _ShopProfileScreenState extends State<ShopProfileScreen> {
   final _form = GlobalKey<FormState>();
+  late ShopProfile _profile = widget.profile;
   late final _name = TextEditingController(text: widget.profile.name);
   late final _category = TextEditingController(text: widget.profile.category);
   bool _saving = false;
@@ -60,7 +61,11 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
   Future<void> _export() => showExportBackupDialog(context, widget.storage);
 
   Future<void> _import() async {
-    final profile = await showImportBackupDialog(context, widget.storage);
+    final profile = await showImportBackupDialog(
+      context,
+      widget.storage,
+      lock: widget.lock,
+    );
     if (!mounted || profile == null) return;
     final messenger = ScaffoldMessenger.of(context);
     widget.onImported(profile);
@@ -84,6 +89,7 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
     try {
       await widget.storage.updateShop(profile);
       if (!mounted) return;
+      setState(() => _profile = profile);
       widget.onSaved(profile);
       ScaffoldMessenger.of(
         context,
@@ -190,7 +196,7 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
                                         CrossAxisAlignment.start,
                                     children: [
                                       Text(
-                                        widget.profile.name,
+                                        _profile.name,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
@@ -200,7 +206,7 @@ class _ShopProfileScreenState extends State<ShopProfileScreen> {
                                         ),
                                       ),
                                       Text(
-                                        widget.profile.category,
+                                        _profile.category,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
@@ -924,6 +930,9 @@ class _ArchivedItemsScreenState extends State<ArchivedItemsScreen> {
   Future<void> _delete(Map<String, Object?> row) async {
     final id = row['id'] as int;
     final name = row['name'] as String;
+    final counts = await widget.storage.itemTransactionCounts(id);
+    if (!mounted) return;
+    final hasHistory = counts.salesCount > 0 || counts.purchaseCount > 0;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -941,7 +950,20 @@ class _ArchivedItemsScreenState extends State<ArchivedItemsScreen> {
             Expanded(child: Text('Hapus barang?')),
           ],
         ),
-        content: Text('$name akan dihapus permanen dari daftar barang.'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('$name akan dihapus permanen dari daftar barang.'),
+            if (hasHistory) ...[
+              const SizedBox(height: 10),
+              Text(
+                'Barang ini tercatat pada ${counts.salesCount} penjualan dan ${counts.purchaseCount} pembelian. Riwayat transaksi kas tetap tersimpan.',
+                style: const TextStyle(color: StoklyTheme.muted, fontSize: 12),
+              ),
+            ],
+          ],
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),

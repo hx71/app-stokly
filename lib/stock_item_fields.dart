@@ -13,6 +13,7 @@ class StockItemFields extends StatelessWidget {
     required this.costPrice,
     required this.salePrice,
     required this.quantity,
+    this.existingNames = const {},
     this.allowMissingCostPrice = false,
     this.allowMissingSalePrice = false,
     this.isPurchase = false,
@@ -27,6 +28,7 @@ class StockItemFields extends StatelessWidget {
   final TextEditingController costPrice;
   final TextEditingController salePrice;
   final TextEditingController quantity;
+  final Set<String> existingNames;
   final bool allowMissingCostPrice;
   final bool allowMissingSalePrice;
   final bool isPurchase;
@@ -75,9 +77,14 @@ class StockItemFields extends StatelessWidget {
           ),
           textCapitalization: TextCapitalization.sentences,
           textInputAction: TextInputAction.next,
-          validator: (value) => value == null || value.trim().isEmpty
-              ? 'Masukkan nama barang.'
-              : null,
+          validator: (value) {
+            final trimmed = value?.trim() ?? '';
+            if (trimmed.isEmpty) return 'Masukkan nama barang.';
+            if (existingNames.contains(trimmed.toLowerCase())) {
+              return 'Nama barang sudah digunakan.';
+            }
+            return null;
+          },
         ),
         const SizedBox(height: 14),
         _priceField(

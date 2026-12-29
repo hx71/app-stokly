@@ -173,37 +173,44 @@ class _StoklyHomeState extends State<StoklyHome> {
             storage: _storage,
             profile: profile,
             refreshVersion: _refreshVersion,
+            onNavigate: _selectPage,
             onProfile: () {
-              Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => ShopProfileScreen(
-                    profile: profile,
-                    storage: _storage,
-                    lock: widget.lock,
-                    onReset: () {
-                      setState(() {
-                        _page = 0;
-                        _refreshVersion++;
-                        _shop = Future.value(null);
-                      });
-                    },
-                    onSaved: (profile) => setState(() {
-                      _refreshVersion++;
-                      _shop = Future.value(profile);
-                    }),
-                    onImported: (profile) {
-                      setState(() {
-                        _page = 0;
-                        _refreshVersion++;
-                        _shop = Future.value(profile);
-                      });
-                      if (_pageController.hasClients) {
-                        _pageController.jumpToPage(0);
-                      }
-                    },
-                  ),
-                ),
-              );
+              Navigator.of(context)
+                  .push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => ShopProfileScreen(
+                        profile: profile,
+                        storage: _storage,
+                        lock: widget.lock,
+                        onReset: () {
+                          setState(() {
+                            _page = 0;
+                            _refreshVersion++;
+                            _shop = Future.value(null);
+                          });
+                        },
+                        onSaved: (profile) => setState(() {
+                          _refreshVersion++;
+                          _shop = Future.value(profile);
+                        }),
+                        onImported: (profile) {
+                          setState(() {
+                            _page = 0;
+                            _refreshVersion++;
+                            _shop = Future.value(profile);
+                          });
+                          if (_pageController.hasClients) {
+                            _pageController.jumpToPage(0);
+                          }
+                        },
+                      ),
+                    ),
+                  )
+                  .then((_) {
+                    if (mounted) {
+                      setState(() => _refreshVersion++);
+                    }
+                  });
             },
             kind: index == 0 ? null : CashKind.values[index - 2],
           );
@@ -355,12 +362,19 @@ class _InventoryScreenState extends State<InventoryScreen> {
   }
 
   Future<void> _edit([StockItem? existing]) async {
+    final existingNames = {
+      for (final entry in _items ?? const <StockItem>[])
+        if (entry.id != existing?.id) entry.name.trim().toLowerCase(),
+    };
     final item = await showDialog<StockItem>(
       context: context,
-      builder: (context) => StockItemDialog(item: existing),
+      builder: (context) =>
+          StockItemDialog(item: existing, existingNames: existingNames),
     );
     if (!mounted || item == null) return;
 
+    final restoredFromArchive =
+        (existing?.archived ?? false) && item.quantity > 0;
     await _save(
       () => widget.storage.writeItem(
         existing?.id,
@@ -371,10 +385,32 @@ class _InventoryScreenState extends State<InventoryScreen> {
         photo: (bytes: item.photo),
       ),
     );
+    if (!mounted || !restoredFromArchive) return;
+    if (_filter == _StockFilter.archived &&
+        (_items?.every((entry) => !entry.archived) ?? true)) {
+      setState(() => _filter = _StockFilter.all);
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('${item.name} dipulihkan dari arsip karena stok bertambah.'),
+      ),
+    );
   }
 
   Future<void> _remove(StockItem item) async {
-    final confirmed = await showDialog<bool>(
+    final counts = await widget.storage.itemTransactionCounts(item.id!);
+    if (!mounted) return;
+    final hasHistory = counts.salesCount > 0 || counts.purchaseCount > 0;
+    final canSuggestArchive = !item.archived && item.quantity == 0;
+    final warnings = <String>[
+      if (item.quantity > 0) 'Barang ini masih memiliki stok ${item.quantity} PCS.',
+      if (counts.salesCount > 0)
+        'Tercatat pada ${counts.salesCount} transaksi penjualan.',
+      if (counts.purchaseCount > 0)
+        'Tercatat pada ${counts.purchaseCount} transaksi pembelian.',
+    ];
+
+    final action = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Row(
@@ -391,23 +427,78 @@ class _InventoryScreenState extends State<InventoryScreen> {
             Expanded(child: Text('Hapus barang?')),
           ],
         ),
-        content: Text('${item.name} akan dihapus dari daftar stok.'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('${item.name} akan dihapus dari daftar stok.'),
+            if (warnings.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: StoklyTheme.warningBg,
+                  borderRadius: BorderRadius.circular(StoklyTheme.radiusSm),
+                  border: Border.all(
+                    color: StoklyTheme.warningColor.withValues(alpha: 0.25),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final warning in warnings)
+                      Text(
+                        '• $warning',
+                        style: const TextStyle(
+                          color: StoklyTheme.ink,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    if (hasHistory && canSuggestArchive) ...[
+                      const SizedBox(height: 4),
+                      const Text(
+                        'Disarankan untuk mengarsipkan saja agar riwayat tetap rapi.',
+                        style: TextStyle(
+                          color: StoklyTheme.muted,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(context),
             child: const Text('Batal'),
           ),
+          if (hasHistory && canSuggestArchive)
+            OutlinedButton(
+              onPressed: () => Navigator.pop(context, 'archive'),
+              child: const Text('Arsipkan'),
+            ),
           FilledButton(
             style: FilledButton.styleFrom(
               backgroundColor: StoklyTheme.expenseColor,
             ),
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(context, 'delete'),
             child: const Text('Hapus'),
           ),
         ],
       ),
     );
-    if (!mounted || confirmed != true) return;
+    if (!mounted || action == null) return;
+    if (action == 'archive') {
+      await _toggleArchive(item);
+      return;
+    }
     await _save(() => widget.storage.deleteItem(item.id!));
   }
 
@@ -1145,9 +1236,14 @@ class _StockTableRow extends StatelessWidget {
 }
 
 class StockItemDialog extends StatefulWidget {
-  const StockItemDialog({super.key, this.item});
+  const StockItemDialog({
+    super.key,
+    this.item,
+    this.existingNames = const {},
+  });
 
   final StockItem? item;
+  final Set<String> existingNames;
 
   @override
   State<StockItemDialog> createState() => _StockItemDialogState();
@@ -1214,16 +1310,57 @@ class _StockItemDialogState extends State<StockItemDialog> {
       ),
       content: Form(
         key: _form,
-        child: StockItemFields(
-          name: _name,
-          costPrice: _costPrice,
-          salePrice: _salePrice,
-          quantity: _quantity,
-          allowMissingCostPrice: isEdit && widget.item?.costPrice == null,
-          allowMissingSalePrice: isEdit && widget.item?.salePrice == null,
-          onSubmitted: _submit,
-          photo: _photo,
-          onPhotoChanged: (photo) => setState(() => _photo = photo),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            StockItemFields(
+              name: _name,
+              costPrice: _costPrice,
+              salePrice: _salePrice,
+              quantity: _quantity,
+              existingNames: widget.existingNames,
+              allowMissingCostPrice: isEdit && widget.item?.costPrice == null,
+              allowMissingSalePrice: isEdit && widget.item?.salePrice == null,
+              onSubmitted: _submit,
+              photo: _photo,
+              onPhotoChanged: (photo) => setState(() => _photo = photo),
+            ),
+            if (widget.item?.archived ?? false) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: StoklyTheme.surfaceAlt,
+                  borderRadius: BorderRadius.circular(StoklyTheme.radiusSm),
+                  border: Border.all(color: StoklyTheme.border),
+                ),
+                child: const Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.info_outline,
+                      size: 16,
+                      color: StoklyTheme.muted,
+                    ),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Menambah stok lebih dari 0 akan otomatis memulihkan barang dari arsip.',
+                        style: TextStyle(
+                          color: StoklyTheme.muted,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
         ),
       ),
       actions: [

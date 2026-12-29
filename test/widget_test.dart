@@ -1019,6 +1019,329 @@ void main() {
     expect(find.text('Gula'), findsOneWidget);
     expect(find.text('Semua (2)'), findsOneWidget);
   });
+
+  testWidgets('external activity suppresses AppLock lifecycle lock', (
+    tester,
+  ) async {
+    final lock = AppLock();
+    await lock.setPin('246810');
+    lock.dispose();
+    final storage = TestStorage();
+
+    await tester.pumpWidget(StoklyApp(storage: storage));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '246810');
+    await tester.tap(find.text('Buka kunci'));
+    await tester.pumpAndSettle();
+    expect(find.text('Stokly terkunci'), findsNothing);
+
+    await AppLock.runExternalActivity(() async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+    });
+    expect(find.text('Stokly terkunci'), findsNothing);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('Stokly terkunci'), findsOneWidget);
+  });
+
+  test(
+    'SQLite weighted average restock, synced sale/purchase edits, and delete rollback',
+    () async {
+      SharedPreferencesAsyncPlatform.instance =
+          InMemorySharedPreferencesAsync.empty();
+      sqfliteFfiInit();
+      final storage = StoklyStorage(
+        factory: databaseFactoryFfi,
+        path: inMemoryDatabasePath,
+      );
+      addTearDown(() async => (await storage.database).close());
+
+      await storage.createShop((name: 'Toko Uji', category: 'Sembako'), 100000);
+      await storage.recordPurchase(
+        itemName: 'Kopi',
+        quantity: 2,
+        unitCost: 4000,
+        salePrice: 8000,
+      );
+      // Restock 2 more at 6000 -> weighted average should be 5000, sale_price updated to 9000.
+      await storage.recordPurchase(
+        itemId: 1,
+        quantity: 2,
+        unitCost: 6000,
+        salePrice: 9000,
+      );
+      var item = (await storage.items()).single;
+      expect(item['quantity'], 4);
+      expect(item['cost_price'], 5000);
+      expect(item['sale_price'], 9000);
+
+      // Record sale of 3 units at 9000 -> stock 1, COGS 15000.
+      await storage.recordSale(itemId: 1, quantity: 3, unitPrice: 9000);
+      final saleId = (await storage.cash()).first['id'] as int;
+      expect((await storage.items()).single['quantity'], 1);
+
+      // Synced edit sale: change qty from 3 to 2, unitPrice to 10000 -> stock 2, COGS 10000.
+      await storage.updateSale(
+        id: saleId,
+        quantity: 2,
+        unitPrice: 10000,
+        note: 'Diskon batal',
+      );
+      expect((await storage.items()).single['quantity'], 2);
+      var saleRow = (await storage.cash()).first;
+      expect(saleRow['amount'], 20000);
+      expect(saleRow['quantity'], 2);
+      expect(saleRow['cost_of_goods'], 10000);
+      expect(saleRow['note'], '2x Kopi · Diskon batal');
+
+      // Delete sale with stock rollback -> stock returns to 4.
+      await storage.deleteCash(saleId, adjustStock: true);
+      expect((await storage.items()).single['quantity'], 4);
+
+      // Edit restock purchase: change qty from 2 to 3 -> stock becomes 5.
+      final purchaseId = (await storage.cash()).first['id'] as int;
+      await storage.updatePurchase(id: purchaseId, quantity: 3, unitCost: 6000);
+      expect((await storage.items()).single['quantity'], 5);
+
+      // Delete restock purchase with stock rollback -> stock becomes 2.
+      await storage.deleteCash(purchaseId, adjustStock: true);
+      expect((await storage.items()).single['quantity'], 2);
+
+      // Archive after selling all 2 units, then auto-unarchive when quantity edited > 0.
+      await storage.recordSale(itemId: 1, quantity: 2, unitPrice: 9000);
+      await storage.setItemArchived(1, true);
+      expect(await storage.items(), isEmpty);
+      await storage.writeItem(1, 'Kopi', 1, costPrice: 5000, salePrice: 9000);
+      item = (await storage.items()).single;
+      expect(item['archived'], 0);
+      expect(item['quantity'], 1);
+    },
+  );
+
+  testWidgets(
+    'edits and deletes stock-linked sale in UI with synced stock rollback',
+    (tester) async {
+      final storage = TestStorage();
+      await storage.writeItem(null, 'Kopi', 5, costPrice: 4000, salePrice: 7000);
+      await storage.recordSale(itemId: 1, quantity: 3, unitPrice: 7000);
+
+      await tester.pumpWidget(StoklyApp(storage: storage));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.arrow_circle_down_outlined));
+      await tester.pumpAndSettle();
+
+      // Synced edit: reduce sold qty from 3 to 1.
+      await tester.tap(find.byTooltip('Ubah penjualan'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Perubahan jumlah otomatis menyesuaikan stok barang.'),
+        findsOneWidget,
+      );
+      await tester.enterText(find.byType(TextFormField).first, '1');
+      await tester.tap(find.text('Simpan'));
+      await tester.pumpAndSettle();
+
+      expect((await storage.items()).single['quantity'], 4);
+      expect(find.textContaining('1x Kopi'), findsOneWidget);
+
+      // Delete sale with stock rollback -> stock returns to 5.
+      await tester.tap(find.byTooltip('Hapus penjualan'));
+      await tester.pumpAndSettle();
+      expect(find.text('Kembalikan stok barang (+1 PCS)'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Hapus'));
+      await tester.pumpAndSettle();
+
+      expect((await storage.items()).single['quantity'], 5);
+      expect(find.text('Belum ada transaksi'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'prevents duplicate item names and retains deleted items in sales report',
+    (tester) async {
+      final storage = TestStorage();
+      await storage.writeItem(null, 'Kopi', 2, costPrice: 4000, salePrice: 7000);
+      await storage.recordSale(itemId: 1, quantity: 2, unitPrice: 7000);
+
+      await openInventory(tester, storage);
+      await tester.tap(find.byTooltip('Tambah barang'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField).first, 'kopi');
+      await tester.enterText(find.byType(TextFormField).at(1), '4000');
+      await tester.enterText(find.byType(TextFormField).at(2), '7000');
+      await tester.enterText(find.byType(TextFormField).last, '3');
+      await tester.tap(find.text('Simpan'));
+      await tester.pumpAndSettle();
+      expect(find.text('Nama barang sudah digunakan.'), findsOneWidget);
+      await tester.tap(find.text('Batal'));
+      await tester.pumpAndSettle();
+
+      // Deleting an item with sales history warns and offers Arsipkan, or deletes cleanly.
+      await tester.tap(find.byTooltip('Hapus Kopi'));
+      await tester.pumpAndSettle();
+      expect(find.text('Arsipkan'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Hapus'));
+      await tester.pumpAndSettle();
+
+      // Go back to Dashboard: sales report still shows deleted Kopi so totals match!
+      await tester.tap(find.byIcon(Icons.space_dashboard_outlined));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('Dihapus'),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Kopi'), findsOneWidget);
+      expect(find.text('Dihapus'), findsOneWidget);
+      expect(find.text('+Rp 6.000'), findsNWidgets(2));
+    },
+  );
+
+  testWidgets(
+    'requires PIN when importing backup from profile and updates header immediately',
+    (tester) async {
+      final lock = AppLock();
+      await lock.setPin('246810');
+      lock.dispose();
+
+      final source = TestStorage()
+        ..profile = (name: 'Toko Impor', category: 'Kopi');
+      final backupJson = await source.exportBackupJson();
+
+      final target = TestStorage();
+      await tester.pumpWidget(StoklyApp(storage: target));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '246810');
+      await tester.tap(find.text('Buka kunci'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Profil'));
+      await tester.pumpAndSettle();
+
+      // Saving profile updates the header inside ShopProfileScreen immediately.
+      await tester.enterText(find.byType(TextFormField).first, 'Toko Segar');
+      await tester.tap(find.text('Simpan profil'));
+      await tester.pumpAndSettle();
+      expect(find.text('Toko Segar'), findsNWidgets(2));
+
+      final profileList = find.descendant(
+        of: find.byType(ShopProfileScreen),
+        matching: find.byType(ListView),
+      );
+      await tester.drag(profileList, const Offset(0, -400));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Impor data'));
+      await tester.pumpAndSettle();
+
+      final dialogFields = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(dialogFields.first, backupJson);
+      await tester.enterText(dialogFields.last, '000000');
+      await tester.tap(find.widgetWithText(FilledButton, 'Impor data'));
+      await tester.pumpAndSettle();
+      expect(find.text('PIN salah.'), findsOneWidget);
+
+      await tester.enterText(dialogFields.last, '246810');
+      await tester.tap(find.widgetWithText(FilledButton, 'Impor data'));
+      await tester.pumpAndSettle();
+      expect(find.text('Toko Impor'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'allows blank initial capital on setup and supports dashboard card navigation',
+    (tester) async {
+      final storage = TestStorage()..profile = null;
+      await tester.pumpWidget(StoklyApp(storage: storage));
+      await tester.pumpAndSettle();
+
+      final fields = find.byType(TextFormField);
+      await tester.enterText(fields.at(0), 'Toko Kosong');
+      await tester.enterText(fields.at(1), 'Umum');
+      // Leave capital blank -> defaults to 0.
+      await tester.ensureVisible(find.text('Simpan dan mulai'));
+      await tester.tap(find.text('Simpan dan mulai'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Toko Kosong'), findsOneWidget);
+      expect(await storage.cash(), isEmpty);
+
+      // Tap "Modal dalam barang" card on Dashboard to jump to Barang tab.
+      await tester.tap(find.text('Modal dalam barang'));
+      await tester.pumpAndSettle();
+      expect(find.text('Stok barang'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'records quick income/expense from dashboard and shows grouped daily ledger',
+    (tester) async {
+      final storage = TestStorage();
+      await storage.writeItem(null, 'Gula', 2, costPrice: 10000, salePrice: 13000);
+      await tester.pumpWidget(StoklyApp(storage: storage));
+      await tester.pumpAndSettle();
+
+      // Quick action: record operational expense from Dashboard.
+      await tester.tap(find.text('Catat pengeluaran'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Manual'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField).first, '15000');
+      await tester.enterText(
+        find
+            .descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(TextField),
+            )
+            .last,
+        'Listrik toko',
+      );
+      await tester.tap(find.text('Simpan'));
+      await tester.pumpAndSettle();
+
+      // Recent cash section on Dashboard shows the recorded expense.
+      await tester.scrollUntilVisible(
+        find.text('Catatan terbaru'),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Listrik toko'), findsOneWidget);
+      expect(find.text('−Rp 15.000'), findsOneWidget);
+
+      // Add a stock purchase expense too, then verify breakdown & daily group on Pengeluaran tab.
+      await storage.recordPurchase(itemId: 1, quantity: 3, unitCost: 10000);
+      await tester.tap(find.byIcon(Icons.arrow_circle_up_outlined));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('Beli stok Rp 30.000 · Operasional Rp 15.000'),
+        findsOneWidget,
+      );
+      expect(find.text('Beli stok'), findsOneWidget);
+      expect(find.text('Operasional'), findsOneWidget);
+      expect(find.text('14 Des 2026'), findsOneWidget);
+      expect(find.text('−Rp 45.000'), findsOneWidget);
+    },
+  );
 }
 
 Future<void> openInventory(WidgetTester tester, TestStorage storage) async {
@@ -1111,6 +1434,102 @@ class TestStorage extends StoklyStorage {
   }
 
   @override
+  Future<void> updateSale({
+    required int id,
+    required int quantity,
+    required int unitPrice,
+    String note = '',
+  }) async {
+    final row = _cash.singleWhere(
+      (r) =>
+          r['id'] == id &&
+          r['kind'] == CashKind.income.name &&
+          r['origin'] == CashOrigin.sale.name,
+    );
+    final itemId = row['item_id'] as int;
+    final oldQty = row['quantity'] as int;
+    final item = _items[itemId]!;
+    final available = (item['quantity'] as int) + oldQty;
+    if (available < quantity) throw StateError('Stok tidak mencukupi.');
+    final nextQty = available - quantity;
+    item['quantity'] = nextQty;
+    if (nextQty > 0) item['archived'] = 0;
+    final oldCost = row['cost_of_goods'] as int?;
+    final unitCost = oldCost != null
+        ? oldCost ~/ oldQty
+        : item['cost_price'] as int?;
+    final summary = '${quantity}x ${item['name']}';
+    row['amount'] = quantity * unitPrice;
+    row['quantity'] = quantity;
+    row['cost_of_goods'] = unitCost == null ? null : quantity * unitCost;
+    row['note'] = note.trim().isEmpty ? summary : '$summary · ${note.trim()}';
+  }
+
+  @override
+  Future<void> updatePurchase({
+    required int id,
+    required int quantity,
+    required int unitCost,
+    String note = '',
+  }) async {
+    final row = _cash.singleWhere(
+      (r) =>
+          r['id'] == id &&
+          r['kind'] == CashKind.expense.name &&
+          r['origin'] == CashOrigin.purchase.name,
+    );
+    final itemId = row['item_id'] as int;
+    final oldQty = row['quantity'] as int;
+    final item = _items[itemId]!;
+    final nextQty = (item['quantity'] as int) + (quantity - oldQty);
+    if (nextQty < 0) throw StateError('Stok tidak mencukupi.');
+    item['quantity'] = nextQty;
+    if (nextQty > 0) item['archived'] = 0;
+    final summary = '${quantity}x ${item['name']}';
+    row['amount'] = quantity * unitCost;
+    row['quantity'] = quantity;
+    row['note'] = note.trim().isEmpty ? summary : '$summary · ${note.trim()}';
+  }
+
+  @override
+  Future<void> deleteCash(int id, {bool adjustStock = true}) async {
+    final index = _cash.indexWhere((row) => row['id'] == id);
+    if (index == -1) throw StateError('Transaksi tidak ditemukan.');
+    final row = _cash[index];
+    final origin = row['origin'] as String?;
+    final itemId = row['item_id'] as int?;
+    final qty = row['quantity'] as int?;
+    if (adjustStock && itemId != null && qty != null && qty > 0) {
+      final item = _items[itemId];
+      if (item != null) {
+        final currentQty = item['quantity'] as int;
+        if (origin == CashOrigin.sale.name) {
+          item['quantity'] = currentQty + qty;
+          item['archived'] = 0;
+        } else if (origin == CashOrigin.purchase.name) {
+          if (currentQty < qty) throw StateError('Stok tidak mencukupi.');
+          item['quantity'] = currentQty - qty;
+        }
+      }
+    }
+    _cash.removeAt(index);
+  }
+
+  @override
+  Future<({int salesCount, int purchaseCount})> itemTransactionCounts(
+    int itemId,
+  ) async {
+    var sales = 0;
+    var purchases = 0;
+    for (final row in _cash) {
+      if (row['item_id'] != itemId) continue;
+      if (row['origin'] == CashOrigin.sale.name) sales++;
+      if (row['origin'] == CashOrigin.purchase.name) purchases++;
+    }
+    return (salesCount: sales, purchaseCount: purchases);
+  }
+
+  @override
   Future<void> recordSale({
     required int itemId,
     required int quantity,
@@ -1148,14 +1567,25 @@ class TestStorage extends StoklyStorage {
     String note = '',
   }) async {
     late final String name;
+    late final int targetItemId;
     if (itemId != null) {
+      targetItemId = itemId;
       final item = _items[itemId]!;
-      item['quantity'] = (item['quantity'] as int) + quantity;
-      item['cost_price'] = unitCost;
+      final currentQty = item['quantity'] as int;
+      final currentCost = item['cost_price'] as int?;
+      item['quantity'] = currentQty + quantity;
+      item['cost_price'] = weightedAverageCost(
+        currentQuantity: currentQty,
+        currentCost: currentCost,
+        addedQuantity: quantity,
+        addedUnitCost: unitCost,
+      );
       if (salePrice != null) item['sale_price'] = salePrice;
+      item['archived'] = 0;
       name = item['name'] as String;
     } else {
       name = itemName!.trim();
+      targetItemId = _nextId;
       await writeItem(
         null,
         name,
@@ -1171,6 +1601,8 @@ class TestStorage extends StoklyStorage {
         : '$summary · ${note.trim()}';
     await recordCash(CashKind.expense, quantity * unitCost, fullNote);
     _cash.last['origin'] = CashOrigin.purchase.name;
+    _cash.last['item_id'] = targetItemId;
+    _cash.last['quantity'] = quantity;
   }
 
   @override
@@ -1204,7 +1636,9 @@ class TestStorage extends StoklyStorage {
       'cost_price': costPrice,
       'sale_price': salePrice,
       'photo': photo == null ? (_items[key]?['photo']) : photo.bytes,
-      'archived': _items[key]?['archived'] ?? 0,
+      'archived': id != null && quantity > 0
+          ? 0
+          : (_items[key]?['archived'] ?? 0),
     };
   }
 
@@ -1214,11 +1648,19 @@ class TestStorage extends StoklyStorage {
   }
 
   @override
-  Future<String> exportBackupJson() async => encodeStoklyBackup(
-    profile: profile,
-    items: _items.values.toList(),
-    cash: _cash,
-  );
+  Future<({String json, int itemCount, int cashCount})> exportBackup() async =>
+      (
+        json: encodeStoklyBackup(
+          profile: profile,
+          items: _items.values.toList(),
+          cash: _cash,
+        ),
+        itemCount: _items.length,
+        cashCount: _cash.length,
+      );
+
+  @override
+  Future<String> exportBackupJson() async => (await exportBackup()).json;
 
   @override
   Future<ShopProfile> importBackupJson(String rawJson) async {

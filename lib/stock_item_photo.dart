@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
+import 'app_lock.dart';
 import 'theme.dart';
 
 class StockPhotoField extends StatefulWidget {
@@ -29,12 +30,14 @@ class _StockPhotoFieldState extends State<StockPhotoField> {
       _error = null;
     });
     try {
-      final file = await ImagePicker().pickImage(
-        source: ImageSource.gallery,
-        maxWidth: 640,
-        maxHeight: 640,
-        imageQuality: 75,
-        requestFullMetadata: false,
+      final file = await AppLock.runExternalActivity(
+        () => ImagePicker().pickImage(
+          source: ImageSource.gallery,
+          maxWidth: 640,
+          maxHeight: 640,
+          imageQuality: 75,
+          requestFullMetadata: false,
+        ),
       );
       if (file == null || !mounted) return;
       if (await file.length() > 768 * 1024) {

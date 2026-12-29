@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'app_lock.dart';
 import 'storage.dart';
 import 'theme.dart';
 
@@ -19,11 +20,12 @@ Future<void> showExportBackupDialog(
 /// Opens a dialog to import a JSON backup from a `.json` file or pasted text.
 Future<ShopProfile?> showImportBackupDialog(
   BuildContext context,
-  StoklyStorage storage,
-) => showDialog<ShopProfile>(
+  StoklyStorage storage, {
+  AppLock? lock,
+}) => showDialog<ShopProfile>(
   context: context,
   barrierDismissible: false,
-  builder: (_) => _ImportBackupDialog(storage: storage),
+  builder: (_) => _ImportBackupDialog(storage: storage, lock: lock),
 );
 
 class _ExportBackupDialog extends StatefulWidget {
@@ -36,18 +38,20 @@ class _ExportBackupDialog extends StatefulWidget {
 }
 
 class _ExportBackupDialogState extends State<_ExportBackupDialog> {
-  late final Future<({String json, int itemCount, int cashCount})> _backup =
-      _load();
+  static const _clipboardMaxBytes = 500 * 1024;
+  late final Future<({String json, int itemCount, int cashCount, int byteSize})>
+  _backup = _load();
   bool _working = false;
   String? _error;
 
-  Future<({String json, int itemCount, int cashCount})> _load() async {
-    final json = await widget.storage.exportBackupJson();
-    final parsed = decodeStoklyBackup(json);
+  Future<({String json, int itemCount, int cashCount, int byteSize})>
+  _load() async {
+    final result = await widget.storage.exportBackup();
     return (
-      json: json,
-      itemCount: parsed.items.length,
-      cashCount: parsed.cash.length,
+      json: result.json,
+      itemCount: result.itemCount,
+      cashCount: result.cashCount,
+      byteSize: utf8.encode(result.json).length,
     );
   }
 
@@ -67,11 +71,13 @@ class _ExportBackupDialogState extends State<_ExportBackupDialog> {
     });
     try {
       final bytes = Uint8List.fromList(utf8.encode(json));
-      final savedUri = await FilePicker.saveFile(
-        dialogTitle: 'Simpan cadangan Stokly',
-        fileName: _backupFileName(),
-        bytes: bytes,
-        mimeType: 'application/json',
+      final savedUri = await AppLock.runExternalActivity(
+        () => FilePicker.saveFile(
+          dialogTitle: 'Simpan cadangan Stokly',
+          fileName: _backupFileName(),
+          bytes: bytes,
+          mimeType: 'application/json',
+        ),
       );
       if (!mounted) return;
       if (savedUri == null) return;
@@ -89,8 +95,15 @@ class _ExportBackupDialogState extends State<_ExportBackupDialog> {
     }
   }
 
-  Future<void> _copyClipboard(String json) async {
+  Future<void> _copyClipboard(String json, int byteSize) async {
     if (_working) return;
+    if (byteSize > _clipboardMaxBytes) {
+      setState(
+        () => _error =
+            'Ukuran cadangan terlalu besar untuk clipboard. Gunakan "Simpan file (.json)".',
+      );
+      return;
+    }
     setState(() {
       _working = true;
       _error = null;
@@ -133,8 +146,11 @@ class _ExportBackupDialogState extends State<_ExportBackupDialog> {
           Expanded(child: Text('Ekspor data')),
         ],
       ),
-      content: FutureBuilder<({String json, int itemCount, int cashCount})>(
-        future: _backup,
+      content:
+          FutureBuilder<
+            ({String json, int itemCount, int cashCount, int byteSize})
+          >(
+            future: _backup,
         builder: (context, snapshot) {
           if (snapshot.hasError) {
             return const Text(
@@ -201,7 +217,9 @@ class _ExportBackupDialogState extends State<_ExportBackupDialog> {
               ),
               const SizedBox(height: 10),
               OutlinedButton.icon(
-                onPressed: _working ? null : () => _copyClipboard(data.json),
+                onPressed: _working
+                    ? null
+                    : () => _copyClipboard(data.json, data.byteSize),
                 style: OutlinedButton.styleFrom(
                   minimumSize: const Size.fromHeight(48),
                   side: const BorderSide(color: StoklyTheme.borderStrong),
@@ -232,9 +250,10 @@ class _ExportBackupDialogState extends State<_ExportBackupDialog> {
 }
 
 class _ImportBackupDialog extends StatefulWidget {
-  const _ImportBackupDialog({required this.storage});
+  const _ImportBackupDialog({required this.storage, this.lock});
 
   final StoklyStorage storage;
+  final AppLock? lock;
 
   @override
   State<_ImportBackupDialog> createState() => _ImportBackupDialogState();
@@ -242,14 +261,18 @@ class _ImportBackupDialog extends StatefulWidget {
 
 class _ImportBackupDialogState extends State<_ImportBackupDialog> {
   final _jsonController = TextEditingController();
+  final _pinController = TextEditingController();
   String? _fileName;
   String? _fileJson;
   bool _working = false;
   String? _error;
 
+  bool get _requiresPin => widget.lock?.enabled ?? false;
+
   @override
   void dispose() {
     _jsonController.dispose();
+    _pinController.dispose();
     super.dispose();
   }
 
@@ -257,10 +280,12 @@ class _ImportBackupDialogState extends State<_ImportBackupDialog> {
     if (_working) return;
     setState(() => _error = null);
     try {
-      final files = await FilePicker.pickFiles(
-        dialogTitle: 'Pilih file cadangan Stokly',
-        type: FileType.custom,
-        allowedExtensions: const ['json'],
+      final files = await AppLock.runExternalActivity(
+        () => FilePicker.pickFiles(
+          dialogTitle: 'Pilih file cadangan Stokly',
+          type: FileType.custom,
+          allowedExtensions: const ['json'],
+        ),
       );
       if (!mounted || files.isEmpty) return;
       final file = files.first;
@@ -294,6 +319,16 @@ class _ImportBackupDialogState extends State<_ImportBackupDialog> {
       _error = null;
     });
     try {
+      if (_requiresPin) {
+        final pin = _pinController.text;
+        final pinError = AppLock.pinPattern.hasMatch(pin)
+            ? await widget.lock!.check(pin)
+            : 'Masukkan 6 digit PIN.';
+        if (pinError != null) {
+          if (mounted) setState(() => _error = pinError);
+          return;
+        }
+      }
       final profile = await widget.storage.importBackupJson(raw);
       if (mounted) Navigator.pop(context, profile);
     } on FormatException catch (error) {
@@ -449,6 +484,10 @@ class _ImportBackupDialogState extends State<_ImportBackupDialog> {
                   hint: '{"app":"stokly","version":1,...}',
                 ),
               ),
+            ],
+            if (_requiresPin) ...[
+              const SizedBox(height: 12),
+              PinField(controller: _pinController, label: 'PIN saat ini'),
             ],
             if (_error != null) ...[
               const SizedBox(height: 12),

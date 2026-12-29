@@ -7,6 +7,49 @@ import 'stock_item_fields.dart';
 import 'storage.dart';
 import 'theme.dart';
 
+const _monthsId = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mei',
+  'Jun',
+  'Jul',
+  'Agu',
+  'Sep',
+  'Okt',
+  'Nov',
+  'Des',
+];
+
+String _twoDigits(int value) => value.toString().padLeft(2, '0');
+
+String _formatTime(DateTime local) =>
+    '${_twoDigits(local.hour)}:${_twoDigits(local.minute)}';
+
+String _formatDateHeading(DateTime local) {
+  final now = DateTime.now();
+  final today = DateTime(now.year, now.month, now.day);
+  final date = DateTime(local.year, local.month, local.day);
+  final full = '${local.day} ${_monthsId[local.month - 1]} ${local.year}';
+  if (date == today) return 'Hari ini · $full';
+  if (date == today.subtract(const Duration(days: 1))) {
+    return 'Kemarin · $full';
+  }
+  return full;
+}
+
+String _formatShortDateTime(DateTime local) =>
+    '${local.day} ${_monthsId[local.month - 1]} · ${_formatTime(local)}';
+
+String _originLabel(CashKind kind, String? origin) => switch (kind) {
+  CashKind.income =>
+    origin == CashOrigin.sale.name ? 'Dari barang' : 'Manual',
+  CashKind.expense =>
+    origin == CashOrigin.purchase.name ? 'Beli stok' : 'Operasional',
+  CashKind.capital => 'Modal',
+};
+
 ({
   Color color,
   Color bg,
@@ -45,6 +88,7 @@ class CashScreen extends StatefulWidget {
     required this.kind,
     required this.profile,
     required this.onProfile,
+    this.onNavigate,
     this.refreshVersion = 0,
   });
 
@@ -52,15 +96,27 @@ class CashScreen extends StatefulWidget {
   final CashKind? kind;
   final ShopProfile profile;
   final VoidCallback onProfile;
+  final ValueChanged<int>? onNavigate;
   final int refreshVersion;
 
   @override
   State<CashScreen> createState() => _CashScreenState();
 }
 
+enum _PeriodFilter {
+  all('Semua'),
+  today('Hari ini'),
+  week('7 hari'),
+  month('Bulan ini');
+
+  const _PeriodFilter(this.label);
+  final String label;
+}
+
 typedef _ItemSalesReport = ({
   String name,
   bool archived,
+  bool deleted,
   int soldQuantity,
   BigInt profitOrLoss,
   bool hasMissingCost,
@@ -68,14 +124,23 @@ typedef _ItemSalesReport = ({
 
 typedef _DashboardData = ({
   List<Map<String, Object?>> cash,
+  List<Map<String, Object?>> items,
   BigInt? stockCapital,
-  List<_ItemSalesReport> salesReport,
 });
 
 class _CashScreenState extends State<CashScreen> {
   static final _saleNotePattern = RegExp(r'^(\d+)x\s+(.+)$');
   late Future<_DashboardData> _data = _read();
   bool _saving = false;
+  _PeriodFilter _period = _PeriodFilter.all;
+  String _query = '';
+  final _search = TextEditingController();
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(CashScreen oldWidget) {
@@ -90,8 +155,8 @@ class _CashScreenState extends State<CashScreen> {
     if (widget.kind != null) {
       return (
         cash: cash,
+        items: const <Map<String, Object?>>[],
         stockCapital: BigInt.zero,
-        salesReport: const <_ItemSalesReport>[],
       );
     }
     final items = await widget.storage.items(
@@ -100,9 +165,25 @@ class _CashScreenState extends State<CashScreen> {
     );
     return (
       cash: cash,
+      items: items,
       stockCapital: _computeStockCapital(items),
-      salesReport: _computeSalesReport(items, cash),
     );
+  }
+
+  static bool _matchesPeriod(String isoCreatedAt, _PeriodFilter period) {
+    if (period == _PeriodFilter.all) return true;
+    final date = DateTime.tryParse(isoCreatedAt)?.toLocal();
+    if (date == null) return false;
+    final now = DateTime.now();
+    final todayStart = DateTime(now.year, now.month, now.day);
+    return switch (period) {
+      _PeriodFilter.all => true,
+      _PeriodFilter.today =>
+        date.year == now.year && date.month == now.month && date.day == now.day,
+      _PeriodFilter.week =>
+        !date.isBefore(todayStart.subtract(const Duration(days: 6))),
+      _PeriodFilter.month => date.year == now.year && date.month == now.month,
+    };
   }
 
   static BigInt? _computeStockCapital(List<Map<String, Object?>> items) {
@@ -117,17 +198,40 @@ class _CashScreenState extends State<CashScreen> {
     return total;
   }
 
+  static String _extractItemNameFromNote(String note) {
+    final match = _saleNotePattern.firstMatch(note.trim());
+    if (match == null) return 'Barang dihapus';
+    final rawName = match.group(2)!;
+    final divider = rawName.indexOf(' · ');
+    final name = (divider == -1 ? rawName : rawName.substring(0, divider))
+        .trim();
+    return name.isEmpty ? 'Barang dihapus' : name;
+  }
+
+  static String _extractExtraNote(String note) {
+    final divider = note.indexOf(' · ');
+    if (divider == -1) return '';
+    return note.substring(divider + 3).trim();
+  }
+
   static List<_ItemSalesReport> _computeSalesReport(
     List<Map<String, Object?>> items,
     List<Map<String, Object?>> cash,
   ) {
     final idByName = <String, int>{};
+    final validItemIds = <int>{};
     final soldQtyById = <int, int>{};
     final profitById = <int, BigInt>{};
     final missingCostIds = <int>{};
 
+    final deletedNames = <String, String>{};
+    final deletedQty = <String, int>{};
+    final deletedProfit = <String, BigInt>{};
+    final deletedMissingCost = <String>{};
+
     for (final item in items) {
       final id = item['id'] as int;
+      validItemIds.add(id);
       idByName[item['name'] as String] = id;
     }
 
@@ -138,9 +242,9 @@ class _CashScreenState extends State<CashScreen> {
       }
       var itemId = row['item_id'] as int?;
       var qty = row['quantity'] as int? ?? 0;
+      final note = (row['note'] as String).trim();
 
       if (itemId == null || qty <= 0) {
-        final note = (row['note'] as String).trim();
         final match = _saleNotePattern.firstMatch(note);
         if (match != null) {
           if (qty <= 0) qty = int.tryParse(match.group(1)!) ?? 0;
@@ -156,15 +260,26 @@ class _CashScreenState extends State<CashScreen> {
         }
       }
 
-      if (itemId == null || !idByName.containsValue(itemId)) continue;
-
-      soldQtyById[itemId] = (soldQtyById[itemId] ?? 0) + qty;
       final cost = row['cost_of_goods'] as int?;
-      if (cost == null) {
-        missingCostIds.add(itemId);
+      if (itemId != null && validItemIds.contains(itemId)) {
+        soldQtyById[itemId] = (soldQtyById[itemId] ?? 0) + qty;
+        if (cost == null) {
+          missingCostIds.add(itemId);
+        } else {
+          final gain = BigInt.from(row['amount'] as int) - BigInt.from(cost);
+          profitById[itemId] = (profitById[itemId] ?? BigInt.zero) + gain;
+        }
       } else {
-        final gain = BigInt.from(row['amount'] as int) - BigInt.from(cost);
-        profitById[itemId] = (profitById[itemId] ?? BigInt.zero) + gain;
+        final parsedName = _extractItemNameFromNote(note);
+        final key = itemId != null ? 'id:$itemId' : 'name:$parsedName';
+        deletedNames.putIfAbsent(key, () => parsedName);
+        deletedQty[key] = (deletedQty[key] ?? 0) + qty;
+        if (cost == null) {
+          deletedMissingCost.add(key);
+        } else {
+          final gain = BigInt.from(row['amount'] as int) - BigInt.from(cost);
+          deletedProfit[key] = (deletedProfit[key] ?? BigInt.zero) + gain;
+        }
       }
     }
 
@@ -173,9 +288,19 @@ class _CashScreenState extends State<CashScreen> {
         (
           name: item['name'] as String,
           archived: (item['archived'] as int? ?? 0) == 1,
+          deleted: false,
           soldQuantity: soldQtyById[item['id'] as int] ?? 0,
           profitOrLoss: profitById[item['id'] as int] ?? BigInt.zero,
           hasMissingCost: missingCostIds.contains(item['id'] as int),
+        ),
+      for (final key in deletedNames.keys)
+        (
+          name: deletedNames[key]!,
+          archived: false,
+          deleted: true,
+          soldQuantity: deletedQty[key] ?? 0,
+          profitOrLoss: deletedProfit[key] ?? BigInt.zero,
+          hasMissingCost: deletedMissingCost.contains(key),
         ),
     ];
   }
@@ -184,26 +309,56 @@ class _CashScreenState extends State<CashScreen> {
     CashKind kind, {
     Map<String, Object?>? entry,
   }) async {
+    final allItems = switch (kind) {
+      CashKind.income || CashKind.expense => await widget.storage.items(
+        includePhotos: false,
+        includeArchived: true,
+      ),
+      CashKind.capital => const <Map<String, Object?>>[],
+    };
+    if (!mounted) return;
+
     final availableItems = entry != null
         ? const <Map<String, Object?>>[]
-        : switch (kind) {
-            CashKind.income ||
-            CashKind.expense => await widget.storage.items(includePhotos: false),
-            CashKind.capital => const <Map<String, Object?>>[],
-          };
-    if (!mounted) return;
+        : allItems.where((row) => (row['archived'] as int? ?? 0) == 0).toList();
+    final existingNames = {
+      for (final row in allItems) (row['name'] as String).trim().toLowerCase(),
+    };
+
+    _SyncedEditContext? syncedEdit;
+    if (entry != null &&
+        (entry['origin'] == CashOrigin.sale.name ||
+            entry['origin'] == CashOrigin.purchase.name)) {
+      final itemId = entry['item_id'] as int?;
+      final oldQty = entry['quantity'] as int?;
+      if (itemId != null && oldQty != null && oldQty > 0) {
+        final match = allItems.where((row) => row['id'] == itemId).firstOrNull;
+        if (match != null) {
+          final amount = entry['amount'] as int;
+          syncedEdit = _SyncedEditContext(
+            itemName: match['name'] as String,
+            currentStock: match['quantity'] as int,
+            oldQuantity: oldQty,
+            unitPrice: (amount / oldQty).round(),
+            extraNote: _extractExtraNote(entry['note'] as String),
+          );
+        }
+      }
+    }
 
     final result = await showDialog<_CashDialogResult>(
       context: context,
       builder: (_) => _CashDialog(
         kind: kind,
         availableItems: availableItems,
+        existingNames: existingNames,
         initialEntry: entry == null
             ? null
             : _ManualCashResult(
                 amount: entry['amount'] as int,
                 note: entry['note'] as String,
               ),
+        syncedEdit: syncedEdit,
         isStockOrigin:
             entry?['origin'] == CashOrigin.purchase.name ||
             entry?['origin'] == CashOrigin.sale.name,
@@ -238,6 +393,27 @@ class _CashScreenState extends State<CashScreen> {
                   note: note,
                 );
             }
+          }
+        case _SyncedStockEditResult(
+          :final quantity,
+          :final unitPrice,
+          :final note,
+        ):
+          final id = entry!['id'] as int;
+          if (kind == CashKind.income) {
+            await widget.storage.updateSale(
+              id: id,
+              quantity: quantity,
+              unitPrice: unitPrice,
+              note: note,
+            );
+          } else {
+            await widget.storage.updatePurchase(
+              id: id,
+              quantity: quantity,
+              unitCost: unitPrice,
+              note: note,
+            );
           }
         case _SaleCashResult(
           :final itemId,
@@ -292,11 +468,132 @@ class _CashScreenState extends State<CashScreen> {
     }
   }
 
+  Future<void> _deleteTransaction(
+    CashKind kind,
+    Map<String, Object?> entry,
+  ) async {
+    final origin = entry['origin'] as String?;
+    final itemId = entry['item_id'] as int?;
+    final qty = entry['quantity'] as int?;
+    final hasStockLink =
+        itemId != null &&
+        qty != null &&
+        qty > 0 &&
+        (origin == CashOrigin.sale.name || origin == CashOrigin.purchase.name);
+    var adjustStock = hasStockLink;
+    final amountText = rupiah(BigInt.from(entry['amount'] as int));
+    final note = (entry['note'] as String).trim();
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Row(
+            children: [
+              StoklyIconBadge(
+                icon: Icons.delete_outline,
+                color: StoklyTheme.expenseColor,
+                background: StoklyTheme.expenseBg,
+                size: 38,
+                iconSize: 19,
+                radius: 11,
+              ),
+              SizedBox(width: 12),
+              Expanded(child: Text('Hapus transaksi?')),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                note.isEmpty
+                    ? '${kind.label} sebesar $amountText akan dihapus.'
+                    : '${kind.label} "$note" sebesar $amountText akan dihapus.',
+              ),
+              if (hasStockLink) ...[
+                const SizedBox(height: 12),
+                CheckboxListTile(
+                  value: adjustStock,
+                  onChanged: (value) =>
+                      setDialogState(() => adjustStock = value ?? true),
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: Text(
+                    origin == CashOrigin.sale.name
+                        ? 'Kembalikan stok barang (+$qty PCS)'
+                        : 'Kurangi stok barang (−$qty PCS)',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: StoklyTheme.expenseColor,
+              ),
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Hapus'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    setState(() => _saving = true);
+    try {
+      await widget.storage.deleteCash(
+        entry['id'] as int,
+        adjustStock: adjustStock,
+      );
+      if (mounted) {
+        setState(() {
+          _data = _read();
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${kind.label} berhasil dihapus.')),
+        );
+      }
+    } on StateError catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(error.message)));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Transaksi gagal dihapus. Coba lagi.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final kind = widget.kind;
     return Scaffold(
       appBar: kind == null ? _buildDashboardAppBar() : _buildCashAppBar(kind),
+      floatingActionButton: kind == null
+          ? null
+          : FloatingActionButton(
+              backgroundColor: _kindStyle(kind).color,
+              foregroundColor: Colors.white,
+              onPressed: _saving ? null : () => _openTransactionForm(kind),
+              tooltip: 'Tambah ${kind.label.toLowerCase()}',
+              child: const Icon(Icons.add, size: StoklyTheme.addIconSize),
+            ),
       body: FutureBuilder(
         future: _data,
         builder: (context, snapshot) {
@@ -416,7 +713,6 @@ class _CashScreenState extends State<CashScreen> {
   }
 
   PreferredSizeWidget _buildCashAppBar(CashKind kind) {
-    final style = _kindStyle(kind);
     return AppBar(
       titleSpacing: 16,
       title: Text(kind.label),
@@ -426,27 +722,6 @@ class _CashScreenState extends State<CashScreen> {
               child: LinearProgressIndicator(),
             )
           : null,
-      actions: [
-        Padding(
-          padding: const EdgeInsets.only(right: 16),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: style.bg,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: style.color.withValues(alpha: 0.22)),
-            ),
-            child: IconButton(
-              onPressed: _saving ? null : () => _openTransactionForm(kind),
-              tooltip: 'Tambah ${kind.label.toLowerCase()}',
-              icon: Icon(
-                Icons.add,
-                color: style.color,
-                size: StoklyTheme.addIconSize,
-              ),
-            ),
-          ),
-        ),
-      ],
     );
   }
 
@@ -462,10 +737,36 @@ class _CashScreenState extends State<CashScreen> {
     final expense = totals['expense']!;
     final remainingCapital = capital - expense;
     final balance = remainingCapital + income;
+
+    final periodCash = _period == _PeriodFilter.all
+        ? cash
+        : cash
+              .where(
+                (row) => _matchesPeriod(row['created_at'] as String, _period),
+              )
+              .toList();
+    final periodTotals = {
+      for (final item in CashKind.values) item.name: BigInt.zero,
+    };
+    for (final row in periodCash) {
+      final category = row['kind'] as String;
+      periodTotals[category] =
+          periodTotals[category]! + BigInt.from(row['amount'] as int);
+    }
+    final salesReport = _computeSalesReport(data.items, periodCash);
+    final recentCash = periodCash
+        .where(
+          (row) =>
+              row['kind'] == CashKind.income.name ||
+              row['kind'] == CashKind.expense.name,
+        )
+        .take(5)
+        .toList();
+
     var result = BigInt.zero;
     var included = 0;
     var excluded = 0;
-    for (final row in cash) {
+    for (final row in periodCash) {
       final kind = row['kind'];
       final origin = row['origin'];
       if (kind == CashKind.capital.name || origin == CashOrigin.purchase.name) {
@@ -494,14 +795,14 @@ class _CashScreenState extends State<CashScreen> {
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
           children: [
             StoklyHeroCard(
-              padding: const EdgeInsets.all(20),
+              padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
-                      vertical: 5,
+                      vertical: 4,
                     ),
                     decoration: BoxDecoration(
                       color: Colors.white.withValues(alpha: 0.14),
@@ -527,7 +828,7 @@ class _CashScreenState extends State<CashScreen> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   FittedBox(
                     fit: BoxFit.scaleDown,
                     alignment: Alignment.centerLeft,
@@ -535,14 +836,14 @@ class _CashScreenState extends State<CashScreen> {
                       rupiah(balance),
                       style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 28,
+                        fontSize: 27,
                         fontWeight: FontWeight.w800,
                         letterSpacing: -0.6,
                         fontFeatures: [FontFeature.tabularFigures()],
                       ),
                     ),
                   ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 4),
                   Text(
                     'Modal + penjualan − pengeluaran',
                     style: TextStyle(
@@ -551,10 +852,34 @@ class _CashScreenState extends State<CashScreen> {
                       fontWeight: FontWeight.w500,
                     ),
                   ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _HeroActionButton(
+                          label: 'Catat penjualan',
+                          icon: Icons.south_west,
+                          onTap: _saving
+                              ? null
+                              : () => _openTransactionForm(CashKind.income),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _HeroActionButton(
+                          label: 'Catat pengeluaran',
+                          icon: Icons.north_east,
+                          onTap: _saving
+                              ? null
+                              : () => _openTransactionForm(CashKind.expense),
+                        ),
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             Row(
               children: [
                 Expanded(
@@ -564,6 +889,9 @@ class _CashScreenState extends State<CashScreen> {
                     icon: Icons.account_balance_wallet_outlined,
                     color: StoklyTheme.capitalColor,
                     background: StoklyTheme.capitalBg,
+                    onTap: widget.onNavigate == null
+                        ? null
+                        : () => widget.onNavigate!(2),
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -578,6 +906,9 @@ class _CashScreenState extends State<CashScreen> {
                     background: remainingCapital.isNegative
                         ? StoklyTheme.expenseBg
                         : StoklyTheme.capitalBg,
+                    onTap: widget.onNavigate == null
+                        ? null
+                        : () => widget.onNavigate!(2),
                   ),
                 ),
               ],
@@ -589,8 +920,52 @@ class _CashScreenState extends State<CashScreen> {
               icon: Icons.inventory_2_outlined,
               color: StoklyTheme.stockColor,
               background: StoklyTheme.stockBg,
+              onTap: widget.onNavigate == null
+                  ? null
+                  : () => widget.onNavigate!(1),
             ),
-            const SizedBox(height: 12),
+            if (remainingCapital.isNegative && balance >= BigInt.zero) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: StoklyTheme.surface,
+                  borderRadius: BorderRadius.circular(StoklyTheme.radiusSm),
+                  border: Border.all(color: StoklyTheme.border),
+                ),
+                child: const Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.info_outline,
+                      size: 16,
+                      color: StoklyTheme.muted,
+                    ),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Sisa modal negatif karena pengeluaran telah melebihi modal awal dan ditutup dari hasil penjualan.',
+                        style: TextStyle(
+                          color: StoklyTheme.muted,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            if (cash.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              _PeriodFilterBar(
+                selected: _period,
+                onSelected: (period) => setState(() => _period = period),
+              ),
+            ],
+            const SizedBox(height: 10),
             const Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -699,7 +1074,10 @@ class _CashScreenState extends State<CashScreen> {
                     child: _DashboardStatCard(
                       label: [CashKind.income, CashKind.expense][i].label,
                       value: rupiah(
-                        totals[[CashKind.income, CashKind.expense][i].name]!,
+                        periodTotals[[
+                          CashKind.income,
+                          CashKind.expense,
+                        ][i].name]!,
                       ),
                       icon: _kindStyle(
                         [CashKind.income, CashKind.expense][i],
@@ -710,6 +1088,9 @@ class _CashScreenState extends State<CashScreen> {
                       background: _kindStyle(
                         [CashKind.income, CashKind.expense][i],
                       ).bg,
+                      onTap: widget.onNavigate == null
+                          ? null
+                          : () => widget.onNavigate!(i == 0 ? 3 : 4),
                     ),
                   ),
                 ],
@@ -717,13 +1098,24 @@ class _CashScreenState extends State<CashScreen> {
             ),
             const SizedBox(height: 12),
             _CashFlowSummaryCard(
-              capital: capital,
-              income: income,
-              expense: expense,
-              transactionCount: cash.length,
+              capital: periodTotals['capital']!,
+              income: periodTotals['income']!,
+              expense: periodTotals['expense']!,
+              transactionCount: periodCash.length,
             ),
+            if (recentCash.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              _RecentCashSection(
+                entries: recentCash,
+                onTapEntry: widget.onNavigate == null
+                    ? null
+                    : (kind) => widget.onNavigate!(
+                        kind == CashKind.income ? 3 : 4,
+                      ),
+              ),
+            ],
             const SizedBox(height: 16),
-            _SalesReportSection(entries: data.salesReport),
+            _SalesReportSection(entries: salesReport),
           ],
         ),
       ),
@@ -737,7 +1129,42 @@ class _CashScreenState extends State<CashScreen> {
     Map<String, BigInt> totals,
   ) {
     final style = _kindStyle(kind);
-    final entries = cash.where((row) => row['kind'] == kind.name).toList();
+    final allKindEntries = cash
+        .where((row) => row['kind'] == kind.name)
+        .toList();
+    final query = _query.trim().toLowerCase();
+    final entries = allKindEntries.where((row) {
+      if (!_matchesPeriod(row['created_at'] as String, _period)) return false;
+      if (query.isNotEmpty) {
+        final note = (row['note'] as String).toLowerCase();
+        if (!note.contains(query)) return false;
+      }
+      return true;
+    }).toList();
+    final filteredTotal = entries.fold<BigInt>(
+      BigInt.zero,
+      (sum, row) => sum + BigInt.from(row['amount'] as int),
+    );
+    var stockTotal = BigInt.zero;
+    var manualTotal = BigInt.zero;
+    if (kind == CashKind.income || kind == CashKind.expense) {
+      for (final row in entries) {
+        final amount = BigInt.from(row['amount'] as int);
+        final origin = row['origin'] as String?;
+        if (origin == CashOrigin.sale.name ||
+            origin == CashOrigin.purchase.name) {
+          stockTotal += amount;
+        } else {
+          manualTotal += amount;
+        }
+      }
+    }
+    final showBreakdown =
+        stockTotal > BigInt.zero && manualTotal > BigInt.zero;
+    final dayGroups = _groupByDay(entries);
+    final periodTitle = _period == _PeriodFilter.all
+        ? 'Total ${kind.label.toLowerCase()}'
+        : 'Total ${kind.label.toLowerCase()} · ${_period.label}';
 
     return Center(
       child: ConstrainedBox(
@@ -745,7 +1172,7 @@ class _CashScreenState extends State<CashScreen> {
         child: CustomScrollView(
           slivers: [
             SliverPadding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
               sliver: SliverToBoxAdapter(
                 child: StoklyHeroCard(
                   colors: style.gradient,
@@ -758,7 +1185,7 @@ class _CashScreenState extends State<CashScreen> {
                         children: [
                           Expanded(
                             child: Text(
-                              'Total ${kind.label.toLowerCase()}',
+                              periodTitle,
                               style: TextStyle(
                                 color: Colors.white.withValues(alpha: 0.9),
                                 fontSize: 13.5,
@@ -792,7 +1219,7 @@ class _CashScreenState extends State<CashScreen> {
                         fit: BoxFit.scaleDown,
                         alignment: Alignment.centerLeft,
                         child: Text(
-                          rupiah(totals[kind.name]!),
+                          rupiah(filteredTotal),
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 28,
@@ -802,17 +1229,70 @@ class _CashScreenState extends State<CashScreen> {
                           ),
                         ),
                       ),
+                      if (showBreakdown) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          kind == CashKind.income
+                              ? 'Dari barang ${rupiah(stockTotal)} · Manual ${rupiah(manualTotal)}'
+                              : 'Beli stok ${rupiah(stockTotal)} · Operasional ${rupiah(manualTotal)}',
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.88),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
               ),
             ),
-            if (entries.isEmpty)
+            if (allKindEntries.isNotEmpty)
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                sliver: SliverToBoxAdapter(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      TextField(
+                        controller: _search,
+                        onChanged: (value) => setState(() => _query = value),
+                        decoration: InputDecoration(
+                          hintText: 'Cari keterangan…',
+                          prefixIcon: const Icon(
+                            Icons.search,
+                            size: 20,
+                            color: StoklyTheme.muted,
+                          ),
+                          suffixIcon: _query.isEmpty
+                              ? null
+                              : IconButton(
+                                  onPressed: () {
+                                    _search.clear();
+                                    setState(() => _query = '');
+                                  },
+                                  icon: const Icon(Icons.close, size: 18),
+                                ),
+                          fillColor: StoklyTheme.surface,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      _PeriodFilterBar(
+                        selected: _period,
+                        onSelected: (period) =>
+                            setState(() => _period = period),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            if (allKindEntries.isEmpty)
               SliverFillRemaining(
                 hasScrollBody: false,
                 child: Center(
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(24, 16, 24, 80),
+                    padding: const EdgeInsets.fromLTRB(24, 16, 24, 96),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -835,7 +1315,7 @@ class _CashScreenState extends State<CashScreen> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'Ketuk tombol + di kanan atas untuk mencatat ${kind.label.toLowerCase()}.',
+                          'Ketuk tombol + untuk mencatat ${kind.label.toLowerCase()}.',
                           textAlign: TextAlign.center,
                           style: const TextStyle(
                             color: StoklyTheme.muted,
@@ -847,41 +1327,63 @@ class _CashScreenState extends State<CashScreen> {
                   ),
                 ),
               )
+            else if (entries.isEmpty)
+              const SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(24, 16, 24, 96),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        StoklyIconBadge(
+                          icon: Icons.search_off_rounded,
+                          color: StoklyTheme.muted,
+                          background: StoklyTheme.surfaceAlt,
+                          size: 56,
+                          iconSize: 26,
+                          radius: 18,
+                        ),
+                        SizedBox(height: 12),
+                        Text(
+                          'Transaksi tidak ditemukan',
+                          style: TextStyle(
+                            color: StoklyTheme.ink,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        SizedBox(height: 4),
+                        Text(
+                          'Coba kata kunci lain atau ubah filter periode.',
+                          style: TextStyle(
+                            color: StoklyTheme.muted,
+                            fontSize: 13.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              )
             else
               SliverPadding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-                sliver: SliverMainAxisGroup(
-                  slivers: [
-                    SliverToBoxAdapter(
-                      child: _CashTableHeader(
-                        color: style.color,
-                        background: style.bg,
-                      ),
-                    ),
-                    SliverList.builder(
-                      itemCount: entries.length,
-                      itemBuilder: (context, index) {
-                        final row = entries[index];
-                        final date = MaterialLocalizations.of(context)
-                            .formatCompactDate(
-                              DateTime.parse(
-                                row['created_at'] as String,
-                              ).toLocal(),
-                            );
-                        final note = (row['note'] as String).trim();
-                        return _CashTableRow(
-                          date: date,
-                          note: note,
-                          amount: rupiah(BigInt.from(row['amount'] as int)),
-                          isLast: index == entries.length - 1,
-                          editTooltip: 'Ubah ${kind.label.toLowerCase()}',
-                          onTap: _saving
-                              ? null
-                              : () => _openTransactionForm(kind, entry: row),
-                        );
-                      },
-                    ),
-                  ],
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 96),
+                sliver: SliverList.separated(
+                  itemCount: dayGroups.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 14),
+                  itemBuilder: (context, index) {
+                    final group = dayGroups[index];
+                    return _CashDayGroupCard(
+                      day: group.day,
+                      subtotal: group.subtotal,
+                      kind: kind,
+                      entries: group.entries,
+                      disabled: _saving,
+                      onEdit: (row) => _openTransactionForm(kind, entry: row),
+                      onDelete: (row) => _deleteTransaction(kind, row),
+                    );
+                  },
                 ),
               ),
           ],
@@ -889,153 +1391,476 @@ class _CashScreenState extends State<CashScreen> {
       ),
     );
   }
-}
 
-class _CashTableHeader extends StatelessWidget {
-  const _CashTableHeader({required this.color, required this.background});
-
-  final Color color;
-  final Color background;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: background,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
-        border: Border.all(color: StoklyTheme.border),
-      ),
-      child: DefaultTextStyle(
-        style: TextStyle(
-          color: color,
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-        ),
-        child: _CashTableColumns(
-          date: _heading('Tanggal'),
-          note: _heading('Keterangan'),
-          amount: _heading('Nominal', align: TextAlign.end),
-          action: const SizedBox(height: 42),
-        ),
-      ),
-    );
+  static List<
+    ({DateTime day, BigInt subtotal, List<Map<String, Object?>> entries})
+  >
+  _groupByDay(List<Map<String, Object?>> entries) {
+    final groups =
+        <
+          DateTime,
+          ({DateTime day, BigInt subtotal, List<Map<String, Object?>> entries})
+        >{};
+    for (final row in entries) {
+      final local = DateTime.parse(row['created_at'] as String).toLocal();
+      final day = DateTime(local.year, local.month, local.day);
+      final amount = BigInt.from(row['amount'] as int);
+      final existing = groups[day];
+      if (existing == null) {
+        groups[day] = (day: day, subtotal: amount, entries: [row]);
+      } else {
+        existing.entries.add(row);
+        groups[day] = (
+          day: existing.day,
+          subtotal: existing.subtotal + amount,
+          entries: existing.entries,
+        );
+      }
+    }
+    return groups.values.toList();
   }
-
-  Widget _heading(String label, {TextAlign? align}) =>
-      Semantics(header: true, child: Text(label, textAlign: align));
 }
 
-class _CashTableColumns extends StatelessWidget {
-  const _CashTableColumns({
-    required this.date,
-    required this.note,
-    required this.amount,
-    required this.action,
-  });
+class _PeriodFilterBar extends StatelessWidget {
+  const _PeriodFilterBar({required this.selected, required this.onSelected});
 
-  final Widget date;
-  final Widget note;
-  final Widget amount;
-  final Widget action;
+  final _PeriodFilter selected;
+  final ValueChanged<_PeriodFilter> onSelected;
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsetsDirectional.only(start: 12, end: 2),
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
       child: Row(
         children: [
-          Expanded(flex: 25, child: date),
-          const SizedBox(width: 6),
-          Expanded(flex: 43, child: note),
-          const SizedBox(width: 6),
-          Expanded(flex: 32, child: amount),
-          SizedBox(width: 44, child: action),
+          for (var i = 0; i < _PeriodFilter.values.length; i++) ...[
+            if (i > 0) const SizedBox(width: 8),
+            Material(
+              color: selected == _PeriodFilter.values[i]
+                  ? StoklyTheme.forest
+                  : StoklyTheme.surface,
+              borderRadius: BorderRadius.circular(20),
+              child: InkWell(
+                onTap: () => onSelected(_PeriodFilter.values[i]),
+                borderRadius: BorderRadius.circular(20),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 13,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                      color: selected == _PeriodFilter.values[i]
+                          ? StoklyTheme.forest
+                          : StoklyTheme.border,
+                    ),
+                  ),
+                  child: Text(
+                    _PeriodFilter.values[i].label,
+                    style: TextStyle(
+                      color: selected == _PeriodFilter.values[i]
+                          ? Colors.white
+                          : StoklyTheme.muted,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
   }
 }
 
-class _CashTableRow extends StatelessWidget {
-  const _CashTableRow({
-    required this.date,
-    required this.note,
-    required this.amount,
-    required this.isLast,
-    required this.editTooltip,
+class _HeroActionButton extends StatelessWidget {
+  const _HeroActionButton({
+    required this.label,
+    required this.icon,
     required this.onTap,
   });
 
-  final String date;
-  final String note;
-  final String amount;
-  final bool isLast;
-  final String editTooltip;
+  final String label;
+  final IconData icon;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    final radius = isLast
-        ? const BorderRadius.vertical(bottom: Radius.circular(14))
-        : BorderRadius.zero;
     return Material(
-      color: StoklyTheme.surface,
-      borderRadius: radius,
-      clipBehavior: isLast ? Clip.antiAlias : Clip.none,
+      color: Colors.white.withValues(alpha: 0.14),
+      borderRadius: BorderRadius.circular(11),
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
-        child: DecoratedBox(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
-            borderRadius: radius,
-            border: const Border(
-              left: BorderSide(color: StoklyTheme.border),
-              right: BorderSide(color: StoklyTheme.border),
-              bottom: BorderSide(color: StoklyTheme.border),
-            ),
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
           ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: _CashTableColumns(
-              date: Text(
-                date,
-                style: const TextStyle(
-                  color: StoklyTheme.muted,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 15, color: StoklyTheme.mint),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RecentCashSection extends StatelessWidget {
+  const _RecentCashSection({required this.entries, this.onTapEntry});
+
+  final List<Map<String, Object?>> entries;
+  final ValueChanged<CashKind>? onTapEntry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          'Catatan terbaru',
+          style: TextStyle(
+            color: StoklyTheme.ink,
+            fontSize: 14.5,
+            fontWeight: FontWeight.w800,
+            letterSpacing: -0.2,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Card(
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: const BorderSide(color: StoklyTheme.border),
+          ),
+          child: Column(
+            children: [
+              for (var i = 0; i < entries.length; i++) ...[
+                if (i > 0)
+                  const Divider(height: 1, color: StoklyTheme.border),
+                _buildRow(entries[i]),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRow(Map<String, Object?> row) {
+    final kind = row['kind'] == CashKind.income.name
+        ? CashKind.income
+        : CashKind.expense;
+    final style = _kindStyle(kind);
+    final local = DateTime.parse(row['created_at'] as String).toLocal();
+    final note = (row['note'] as String).trim();
+    final amount = BigInt.from(row['amount'] as int);
+    final signedAmount = kind == CashKind.income
+        ? '+${rupiah(amount)}'
+        : '−${rupiah(amount)}';
+    final meta =
+        '${_formatShortDateTime(local)} · ${_originLabel(kind, row['origin'] as String?)}';
+
+    return InkWell(
+      onTap: onTapEntry == null ? null : () => onTapEntry!(kind),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: [
+            StoklyIconBadge(
+              icon: style.icon,
+              color: style.color,
+              background: style.bg,
+              size: 34,
+              iconSize: 16,
+              radius: 10,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    note.isEmpty ? kind.label : note,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: StoklyTheme.ink,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    meta,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: StoklyTheme.muted,
+                      fontSize: 11.5,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              signedAmount,
+              style: TextStyle(
+                color: style.color,
+                fontSize: 13,
+                fontWeight: FontWeight.w800,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CashDayGroupCard extends StatelessWidget {
+  const _CashDayGroupCard({
+    required this.day,
+    required this.subtotal,
+    required this.kind,
+    required this.entries,
+    required this.disabled,
+    required this.onEdit,
+    required this.onDelete,
+  });
+
+  final DateTime day;
+  final BigInt subtotal;
+  final CashKind kind;
+  final List<Map<String, Object?>> entries;
+  final bool disabled;
+  final ValueChanged<Map<String, Object?>> onEdit;
+  final ValueChanged<Map<String, Object?>> onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = _kindStyle(kind);
+    final subtotalText = kind == CashKind.expense
+        ? '−${rupiah(subtotal)}'
+        : '+${rupiah(subtotal)}';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Expanded(
+                child: Text(
+                  _formatDateHeading(day),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: StoklyTheme.muted,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                subtotalText,
+                style: TextStyle(
+                  color: style.color,
                   fontSize: 12,
-                  fontFeatures: [FontFeature.tabularFigures()],
-                ),
-              ),
-              note: Text(
-                note.isEmpty ? '—' : note,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: StoklyTheme.ink,
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-              amount: Text(
-                amount,
-                textAlign: TextAlign.end,
-                style: const TextStyle(
-                  color: StoklyTheme.ink,
-                  fontSize: 12.5,
                   fontWeight: FontWeight.w700,
-                  fontFeatures: [FontFeature.tabularFigures()],
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
-              action: IconButton(
-                tooltip: editTooltip,
-                onPressed: onTap,
-                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                icon: const Icon(
-                  Icons.edit_outlined,
-                  color: StoklyTheme.muted,
-                  size: 18,
-                ),
-              ),
-            ),
+            ],
           ),
+        ),
+        Card(
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: const BorderSide(color: StoklyTheme.border),
+          ),
+          child: Column(
+            children: [
+              for (var i = 0; i < entries.length; i++) ...[
+                if (i > 0) const Divider(height: 1, color: StoklyTheme.border),
+                _CashEntryTile(
+                  row: entries[i],
+                  kind: kind,
+                  color: style.color,
+                  editTooltip: 'Ubah ${kind.label.toLowerCase()}',
+                  deleteTooltip: 'Hapus ${kind.label.toLowerCase()}',
+                  onTap: disabled ? null : () => onEdit(entries[i]),
+                  onDelete: disabled ? null : () => onDelete(entries[i]),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _CashEntryTile extends StatelessWidget {
+  const _CashEntryTile({
+    required this.row,
+    required this.kind,
+    required this.color,
+    required this.editTooltip,
+    required this.deleteTooltip,
+    required this.onTap,
+    required this.onDelete,
+  });
+
+  final Map<String, Object?> row;
+  final CashKind kind;
+  final Color color;
+  final String editTooltip;
+  final String deleteTooltip;
+  final VoidCallback? onTap;
+  final VoidCallback? onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final local = DateTime.parse(row['created_at'] as String).toLocal();
+    final note = (row['note'] as String).trim();
+    final amountText = rupiah(BigInt.from(row['amount'] as int));
+    final originText = _originLabel(kind, row['origin'] as String?);
+
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 11, 8, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    note.isEmpty ? kind.label : note,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: StoklyTheme.ink,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      height: 1.3,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Text(
+                    amountText,
+                    textAlign: TextAlign.end,
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Text(
+                  _formatTime(local),
+                  style: const TextStyle(
+                    color: StoklyTheme.muted,
+                    fontSize: 11.5,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: StoklyTheme.surfaceAlt,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: StoklyTheme.border),
+                  ),
+                  child: Text(
+                    originText,
+                    style: const TextStyle(
+                      color: StoklyTheme.muted,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const Spacer(),
+                IconButton(
+                  tooltip: editTooltip,
+                  onPressed: onTap,
+                  padding: EdgeInsets.zero,
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
+                  ),
+                  icon: const Icon(
+                    Icons.edit_outlined,
+                    color: StoklyTheme.muted,
+                    size: 17,
+                  ),
+                ),
+                IconButton(
+                  tooltip: deleteTooltip,
+                  onPressed: onDelete,
+                  padding: EdgeInsets.zero,
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
+                  ),
+                  icon: const Icon(
+                    Icons.delete_outline,
+                    color: StoklyTheme.muted,
+                    size: 17,
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );
@@ -1158,7 +1983,7 @@ class _SalesReportSection extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (entry.archived) ...[
+                    if (entry.archived || entry.deleted) ...[
                       const SizedBox(width: 6),
                       Container(
                         padding: const EdgeInsets.symmetric(
@@ -1166,14 +1991,24 @@ class _SalesReportSection extends StatelessWidget {
                           vertical: 2,
                         ),
                         decoration: BoxDecoration(
-                          color: StoklyTheme.surfaceAlt,
+                          color: entry.deleted
+                              ? StoklyTheme.expenseBg
+                              : StoklyTheme.surfaceAlt,
                           borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: StoklyTheme.border),
+                          border: Border.all(
+                            color: entry.deleted
+                                ? StoklyTheme.expenseColor.withValues(
+                                    alpha: 0.25,
+                                  )
+                                : StoklyTheme.border,
+                          ),
                         ),
-                        child: const Text(
-                          'Arsip',
+                        child: Text(
+                          entry.deleted ? 'Dihapus' : 'Arsip',
                           style: TextStyle(
-                            color: StoklyTheme.muted,
+                            color: entry.deleted
+                                ? StoklyTheme.expenseColor
+                                : StoklyTheme.muted,
                             fontSize: 10,
                             fontWeight: FontWeight.w600,
                           ),
@@ -1308,6 +2143,7 @@ class _DashboardStatCard extends StatelessWidget {
     required this.icon,
     required this.color,
     required this.background,
+    this.onTap,
   });
 
   final String label;
@@ -1315,62 +2151,65 @@ class _DashboardStatCard extends StatelessWidget {
   final IconData icon;
   final Color color;
   final Color background;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
+    final content = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(
+        children: [
+          StoklyIconBadge(
+            icon: icon,
+            color: color,
+            background: background,
+            size: 34,
+            iconSize: 17,
+            radius: 10,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: StoklyTheme.muted,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    value,
+                    style: const TextStyle(
+                      color: StoklyTheme.ink,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.3,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
     return Card(
+      clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: const BorderSide(color: StoklyTheme.border),
       ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        child: Row(
-          children: [
-            StoklyIconBadge(
-              icon: icon,
-              color: color,
-              background: background,
-              size: 34,
-              iconSize: 17,
-              radius: 10,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: StoklyTheme.muted,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      value,
-                      style: const TextStyle(
-                        color: StoklyTheme.ink,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: -0.3,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
+      child: onTap == null ? content : InkWell(onTap: onTap, child: content),
     );
   }
 }
@@ -1529,6 +2368,18 @@ class _ManualCashResult extends _CashDialogResult {
   final String note;
 }
 
+class _SyncedStockEditResult extends _CashDialogResult {
+  const _SyncedStockEditResult({
+    required this.quantity,
+    required this.unitPrice,
+    required this.note,
+  });
+
+  final int quantity;
+  final int unitPrice;
+  final String note;
+}
+
 class _SaleCashResult extends _CashDialogResult {
   const _SaleCashResult({
     required this.itemId,
@@ -1563,17 +2414,37 @@ class _PurchaseCashResult extends _CashDialogResult {
   final String note;
 }
 
+class _SyncedEditContext {
+  const _SyncedEditContext({
+    required this.itemName,
+    required this.currentStock,
+    required this.oldQuantity,
+    required this.unitPrice,
+    required this.extraNote,
+  });
+
+  final String itemName;
+  final int currentStock;
+  final int oldQuantity;
+  final int unitPrice;
+  final String extraNote;
+}
+
 class _CashDialog extends StatefulWidget {
   const _CashDialog({
     required this.kind,
     this.availableItems = const [],
+    this.existingNames = const {},
     this.initialEntry,
+    this.syncedEdit,
     this.isStockOrigin = false,
   });
 
   final CashKind kind;
   final List<Map<String, Object?>> availableItems;
+  final Set<String> existingNames;
   final _ManualCashResult? initialEntry;
+  final _SyncedEditContext? syncedEdit;
   final bool isStockOrigin;
 
   @override
@@ -1587,10 +2458,16 @@ class _CashDialogState extends State<_CashDialog> {
     text: formatRupiahInput(widget.initialEntry?.amount),
   );
   final _itemName = TextEditingController();
-  final _quantity = TextEditingController(text: '1');
-  final _unitPrice = TextEditingController();
+  late final _quantity = TextEditingController(
+    text: widget.syncedEdit?.oldQuantity.toString() ?? '1',
+  );
+  late final _unitPrice = TextEditingController(
+    text: formatRupiahInput(widget.syncedEdit?.unitPrice),
+  );
   final _salePrice = TextEditingController();
-  late final _note = TextEditingController(text: widget.initialEntry?.note);
+  late final _note = TextEditingController(
+    text: widget.syncedEdit?.extraNote ?? widget.initialEntry?.note,
+  );
 
   bool get _hasSellableItems =>
       widget.availableItems.any((item) => (item['quantity'] as int) > 0);
@@ -1603,13 +2480,16 @@ class _CashDialogState extends State<_CashDialog> {
   Uint8List? _photo;
 
   bool get _isPurchase => widget.kind == CashKind.expense;
+  bool get _isSyncedEdit => widget.syncedEdit != null;
 
   @override
   void initState() {
     super.initState();
-    final initialItem = _firstSelectableItem();
-    if (initialItem != null) {
-      _selectItem(initialItem['id'] as int);
+    if (!_isSyncedEdit) {
+      final initialItem = _firstSelectableItem();
+      if (initialItem != null) {
+        _selectItem(initialItem['id'] as int);
+      }
     }
     _quantity.addListener(_refreshTotal);
     _unitPrice.addListener(_refreshTotal);
@@ -1642,6 +2522,10 @@ class _CashDialogState extends State<_CashDialog> {
     _unitPrice.text = price != null && price > 0
         ? formatRupiahInput(price)
         : '';
+    if (_isPurchase) {
+      final sale = row['sale_price'] as int?;
+      _salePrice.text = sale != null && sale > 0 ? formatRupiahInput(sale) : '';
+    }
   }
 
   Map<String, Object?>? get _selectedItem {
@@ -1668,7 +2552,19 @@ class _CashDialogState extends State<_CashDialog> {
 
   void _submit() {
     if (!_form.currentState!.validate()) return;
-    if (_fromItem && _isPurchase) {
+    if (_isSyncedEdit) {
+      Navigator.pop(
+        context,
+        _SyncedStockEditResult(
+          quantity: int.parse(_quantity.text.trim()),
+          unitPrice: parseRupiahInput(_unitPrice.text)!,
+          note: _note.text.trim(),
+        ),
+      );
+    } else if (_fromItem && _isPurchase) {
+      final parsedSale = _salePrice.text.trim().isEmpty
+          ? null
+          : parseRupiahInput(_salePrice.text);
       Navigator.pop(
         context,
         _PurchaseCashResult(
@@ -1676,9 +2572,7 @@ class _CashDialogState extends State<_CashDialog> {
           itemName: _selectedItemId == null ? _itemName.text.trim() : null,
           quantity: int.parse(_quantity.text.trim()),
           unitCost: parseRupiahInput(_unitPrice.text)!,
-          salePrice: _selectedItemId == null
-              ? parseRupiahInput(_salePrice.text)
-              : null,
+          salePrice: parsedSale,
           photo: _selectedItemId == null ? _photo : null,
           note: _note.text.trim(),
         ),
@@ -1714,9 +2608,11 @@ class _CashDialogState extends State<_CashDialog> {
             (widget.kind == CashKind.income &&
                 widget.availableItems.isNotEmpty));
 
-    final qty = int.tryParse(_quantity.text.trim()) ?? 0;
-    final price = parseRupiahInput(_unitPrice.text) ?? 0;
-    final total = qty > 0 && price > 0 ? qty * price : 0;
+    final qty = BigInt.tryParse(_quantity.text.trim()) ?? BigInt.zero;
+    final price = parseRupiahInput(_unitPrice.text);
+    final total = qty > BigInt.zero && price != null && price > 0
+        ? qty * BigInt.from(price)
+        : BigInt.zero;
 
     return AlertDialog(
       constraints: StoklyTheme.formDialogConstraints,
@@ -1765,9 +2661,7 @@ class _CashDialogState extends State<_CashDialog> {
                           label: _isPurchase ? 'Beli barang' : 'Dari barang',
                           selected:
                               _fromItem &&
-                              (_isPurchase
-                                  ? _selectedItemId != null
-                                  : true),
+                              (_isPurchase ? _selectedItemId != null : true),
                           onTap: () => setState(() {
                             _fromItem = true;
                             if (_selectedItemId == null) {
@@ -1802,7 +2696,147 @@ class _CashDialogState extends State<_CashDialog> {
               ),
               const SizedBox(height: 14),
             ],
-            if (_fromItem) ...[
+            if (_isSyncedEdit) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: StoklyTheme.surfaceAlt,
+                  borderRadius: BorderRadius.circular(StoklyTheme.radiusSm),
+                  border: Border.all(color: StoklyTheme.border),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.inventory_2_outlined,
+                      size: 18,
+                      color: StoklyTheme.forest,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.syncedEdit!.itemName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: StoklyTheme.ink,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            'Stok saat ini: ${widget.syncedEdit!.currentStock} PCS',
+                            style: const TextStyle(
+                              color: StoklyTheme.muted,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _quantity,
+                keyboardType: TextInputType.number,
+                textInputAction: TextInputAction.next,
+                decoration: StoklyTheme.fieldDecoration(
+                  label: _isPurchase ? 'Jumlah dibeli' : 'Jumlah terjual',
+                  icon: Icons.numbers_rounded,
+                ),
+                validator: (value) {
+                  final digits = value?.trim() ?? '';
+                  final parsed = int.tryParse(digits);
+                  if (!_wholeNumber.hasMatch(digits) ||
+                      parsed == null ||
+                      parsed <= 0) {
+                    return 'Masukkan jumlah lebih dari 0.';
+                  }
+                  final synced = widget.syncedEdit!;
+                  if (!_isPurchase) {
+                    final maxQty = synced.currentStock + synced.oldQuantity;
+                    if (parsed > maxQty) {
+                      return 'Stok tersedia maksimal $maxQty PCS.';
+                    }
+                  } else if (synced.currentStock + (parsed - synced.oldQuantity) <
+                      0) {
+                    final minQty = synced.oldQuantity - synced.currentStock;
+                    return 'Minimal $minQty PCS agar stok tidak negatif.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _unitPrice,
+                inputFormatters: const [RupiahInputFormatter()],
+                keyboardType: TextInputType.number,
+                textInputAction: TextInputAction.next,
+                decoration: StoklyTheme.fieldDecoration(
+                  label: _isPurchase
+                      ? 'Harga beli satuan (Rp)'
+                      : 'Harga jual satuan (Rp)',
+                  prefixText: 'Rp ',
+                ),
+                validator: (value) {
+                  if ((parseRupiahInput(value) ?? 0) <= 0) {
+                    return _isPurchase
+                        ? 'Masukkan harga beli lebih dari 0.'
+                        : 'Masukkan harga jual lebih dari 0.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: style.bg,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: style.color.withValues(alpha: 0.25),
+                  ),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _isPurchase ? 'Total pengeluaran' : 'Total penjualan',
+                        style: const TextStyle(
+                          color: StoklyTheme.ink,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        rupiah(total),
+                        textAlign: TextAlign.end,
+                        style: TextStyle(
+                          color: style.color,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ] else if (_fromItem) ...[
               if (!_isPurchase || _selectedItemId != null) ...[
                 DropdownButtonFormField<int>(
                   initialValue: _selectedItemId,
@@ -1848,6 +2882,7 @@ class _CashDialogState extends State<_CashDialog> {
                   costPrice: _unitPrice,
                   salePrice: _salePrice,
                   quantity: _quantity,
+                  existingNames: widget.existingNames,
                   isPurchase: true,
                   photo: _photo,
                   onPhotoChanged: (photo) => setState(() => _photo = photo),
@@ -1899,6 +2934,27 @@ class _CashDialogState extends State<_CashDialog> {
                     return null;
                   },
                 ),
+                if (_isPurchase) ...[
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: _salePrice,
+                    inputFormatters: const [RupiahInputFormatter()],
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.next,
+                    decoration: StoklyTheme.fieldDecoration(
+                      label: 'Harga jual satuan (opsional)',
+                      prefixText: 'Rp ',
+                    ),
+                    validator: (value) {
+                      final text = value?.trim() ?? '';
+                      if (text.isEmpty) return null;
+                      if (parseRupiahInput(text) == null) {
+                        return 'Masukkan harga jual yang valid.';
+                      }
+                      return null;
+                    },
+                  ),
+                ],
               ],
               const SizedBox(height: 12),
               Container(
@@ -1929,7 +2985,7 @@ class _CashDialogState extends State<_CashDialog> {
                     const SizedBox(width: 8),
                     Flexible(
                       child: Text(
-                        rupiah(BigInt.from(total)),
+                        rupiah(total),
                         textAlign: TextAlign.end,
                         style: TextStyle(
                           color: style.color,
@@ -1982,19 +3038,21 @@ class _CashDialogState extends State<_CashDialog> {
                   borderRadius: BorderRadius.circular(StoklyTheme.radiusSm),
                   border: Border.all(color: StoklyTheme.border),
                 ),
-                child: const Row(
+                child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(
+                    const Icon(
                       Icons.info_outline,
                       size: 16,
                       color: StoklyTheme.muted,
                     ),
-                    SizedBox(width: 8),
+                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Perubahan nominal dan catatan tidak mengubah jumlah stok barang.',
-                        style: TextStyle(
+                        _isSyncedEdit
+                            ? 'Perubahan jumlah otomatis menyesuaikan stok barang.'
+                            : 'Perubahan nominal dan catatan tidak mengubah jumlah stok barang.',
+                        style: const TextStyle(
                           color: StoklyTheme.muted,
                           fontSize: 12,
                         ),

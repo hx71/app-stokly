@@ -38,7 +38,8 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
   Future<void> _save() async {
     if (_saving || !_form.currentState!.validate()) return;
     final profile = (name: _name.text.trim(), category: _category.text.trim());
-    final capital = parseRupiahInput(_capital.text)!;
+    final rawCapital = _capital.text.trim();
+    final capital = rawCapital.isEmpty ? 0 : parseRupiahInput(rawCapital)!;
     setState(() => _saving = true);
     try {
       await widget.storage.createShop(profile, capital);
@@ -160,7 +161,9 @@ class _ShopSetupScreenState extends State<ShopSetupScreen> {
                                     ),
                                   ),
                               validator: (value) {
-                                if (parseRupiahInput(value) == null) {
+                                final text = value?.trim() ?? '';
+                                if (text.isEmpty) return null;
+                                if (parseRupiahInput(text) == null) {
                                   return 'Masukkan nominal rupiah yang valid.';
                                 }
                                 return null;
