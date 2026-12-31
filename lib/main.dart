@@ -92,12 +92,18 @@ class _StoklyHomeState extends State<StoklyHome> {
   final _pageController = PageController();
   int _page = 0;
   int _refreshVersion = 0;
+  int _unpaidFocusVersion = 0;
   late Future<ShopProfile?> _shop = _storage.shop();
 
   @override
   void dispose() {
     _pageController.dispose();
     super.dispose();
+  }
+
+  void _openUnpaidSales() {
+    setState(() => _unpaidFocusVersion++);
+    _selectPage(3);
   }
 
   void _selectPage(int index) {
@@ -174,6 +180,8 @@ class _StoklyHomeState extends State<StoklyHome> {
             profile: profile,
             refreshVersion: _refreshVersion,
             onNavigate: _selectPage,
+            onOpenUnpaidSales: _openUnpaidSales,
+            unpaidFocusVersion: index == 3 ? _unpaidFocusVersion : 0,
             onProfile: () {
               Navigator.of(context)
                   .push(
@@ -1326,7 +1334,7 @@ class _StockItemDialogState extends State<StockItemDialog> {
               photo: _photo,
               onPhotoChanged: (photo) => setState(() => _photo = photo),
             ),
-            if (widget.item?.archived ?? false) ...[
+            if (!isEdit || (widget.item?.archived ?? false)) ...[
               const SizedBox(height: 12),
               Container(
                 padding: const EdgeInsets.symmetric(
@@ -1338,19 +1346,21 @@ class _StockItemDialogState extends State<StockItemDialog> {
                   borderRadius: BorderRadius.circular(StoklyTheme.radiusSm),
                   border: Border.all(color: StoklyTheme.border),
                 ),
-                child: const Row(
+                child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(
+                    const Icon(
                       Icons.info_outline,
                       size: 16,
                       color: StoklyTheme.muted,
                     ),
-                    SizedBox(width: 8),
+                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Menambah stok lebih dari 0 akan otomatis memulihkan barang dari arsip.',
-                        style: TextStyle(
+                        (widget.item?.archived ?? false)
+                            ? 'Menambah stok lebih dari 0 akan otomatis memulihkan barang dari arsip.'
+                            : 'Tambah barang di sini untuk stok awal (tidak memotong saldo kas). Untuk pembelian stok baru, catat lewat menu Pengeluaran.',
+                        style: const TextStyle(
                           color: StoklyTheme.muted,
                           fontSize: 12,
                         ),

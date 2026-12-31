@@ -1342,6 +1342,224 @@ void main() {
       expect(find.text('−Rp 45.000'), findsOneWidget);
     },
   );
+
+  test(
+    'SQLite stores customer name, partial sale payments, settlements, and backup round-trip',
+    () async {
+      SharedPreferencesAsyncPlatform.instance =
+          InMemorySharedPreferencesAsync.empty();
+      sqfliteFfiInit();
+      final storage = StoklyStorage(
+        factory: databaseFactoryFfi,
+        path: inMemoryDatabasePath,
+      );
+      addTearDown(() async => (await storage.database).close());
+
+      await storage.createShop((name: 'Butik Melati', category: 'Pakaian'), 50000);
+      await storage.writeItem(
+        null,
+        'Kemeja Flanel',
+        5,
+        costPrice: 60000,
+        salePrice: 100000,
+      );
+      await storage.recordSale(
+        itemId: 1,
+        quantity: 1,
+        unitPrice: 100000,
+        customerName: 'Ibu Rina',
+        paidAmount: 30000,
+        note: 'DP dulu',
+      );
+      var sale = (await storage.cash()).first;
+      expect(sale['customer_name'], 'Ibu Rina');
+      expect(sale['amount'], 100000);
+      expect(sale['paid_amount'], 30000);
+      expect(cashPaidAmount(sale), 30000);
+      expect(cashRemainingAmount(sale), 70000);
+
+      // Partial installment of 40000 -> paid 70000, remaining 30000.
+      await storage.addSalePayment(id: sale['id'] as int, payment: 40000);
+      sale = (await storage.cash()).first;
+      expect(cashPaidAmount(sale), 70000);
+      expect(cashRemainingAmount(sale), 30000);
+
+      // Backup export & import preserves customer_name and paid_amount.
+      final backup = await storage.exportBackupJson();
+      final parsed = decodeStoklyBackup(backup);
+      final importedSale = parsed.cash.last;
+      expect(importedSale['customer_name'], 'Ibu Rina');
+      expect(importedSale['paid_amount'], 70000);
+
+      // Final settlement of 30000 -> paid 100000, remaining 0.
+      await storage.addSalePayment(id: sale['id'] as int, payment: 30000);
+      sale = (await storage.cash()).first;
+      expect(cashPaidAmount(sale), 100000);
+      expect(cashRemainingAmount(sale), 0);
+    },
+  );
+
+  testWidgets(
+    'records unpaid sale with customer name & partial payment, then settles in Penjualan',
+    (tester) async {
+      final storage = TestStorage();
+      await storage.recordCash(CashKind.capital, 50000, 'Modal awal');
+      await storage.writeItem(
+        null,
+        'Gamis Katun',
+        3,
+        costPrice: 60000,
+        salePrice: 100000,
+      );
+
+      await tester.pumpWidget(StoklyApp(storage: storage));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.arrow_circle_down_outlined));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Tambah penjualan'));
+      await tester.pumpAndSettle();
+
+      // Default status is Lunas; switch to Belum lunas and input partial payment + customer name.
+      expect(find.text('Lunas'), findsOneWidget);
+      await tester.tap(find.text('Belum lunas'));
+      await tester.pumpAndSettle();
+
+      final paidField = find.widgetWithText(TextFormField, 'Sudah dibayar (Rp)');
+      await tester.enterText(paidField, '40000');
+      await tester.pumpAndSettle();
+      expect(find.text('Rp 60.000'), findsOneWidget);
+
+      final customerField = find.widgetWithText(
+        TextField,
+        'Nama pembeli (opsional)',
+      );
+      await tester.enterText(customerField, 'Ibu Rina');
+      await tester.tap(find.text('Simpan'));
+      await tester.pumpAndSettle();
+
+      // Penjualan list displays customer name, Belum lunas status, partial summary, and Bayar button.
+      expect(find.text('Ibu Rina'), findsOneWidget);
+      expect(find.text('Belum lunas'), findsOneWidget);
+      expect(find.text('Belum lunas (1)'), findsOneWidget);
+      expect(find.text('Dibayar Rp 40.000'), findsOneWidget);
+      expect(find.text('Sisa Rp 60.000'), findsOneWidget);
+      expect(
+        find.text('Tagihan Rp 100.000 · Belum lunas Rp 60.000'),
+        findsOneWidget,
+      );
+
+      // Dashboard shows real cash balance (50k + 40k = 90k), Belum lunas (60k), and full profit (40k).
+      await tester.tap(find.byIcon(Icons.space_dashboard_outlined));
+      await tester.pumpAndSettle();
+      expect(find.text('Rp 90.000'), findsOneWidget);
+      final unpaidCard = find.ancestor(
+        of: find.text('Belum lunas'),
+        matching: find.byType(Card),
+      );
+      expect(
+        find.descendant(of: unpaidCard, matching: find.text('Rp 60.000')),
+        findsOneWidget,
+      );
+
+      // Tap Belum lunas card to jump back to Penjualan and record partial installment Rp 20.000.
+      await tester.tap(find.text('Belum lunas'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Bayar'));
+      await tester.pumpAndSettle();
+      expect(find.text('Catat pembayaran'), findsOneWidget);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Nominal pembayaran (Rp)'),
+        '20000',
+      );
+      await tester.tap(find.text('Simpan'));
+      await tester.pumpAndSettle();
+      expect(find.text('Dibayar Rp 60.000'), findsOneWidget);
+      expect(find.text('Sisa Rp 40.000'), findsOneWidget);
+
+      // Let the confirmation snackbar dismiss before tapping Bayar again.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+
+      // Settle the remaining Rp 40.000 (prefilled by default) -> becomes Lunas!
+      await tester.tap(find.text('Bayar'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Simpan'));
+      await tester.pumpAndSettle();
+      expect(find.text('Lunas'), findsOneWidget);
+      expect(find.text('Bayar'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'supports quantity stepper, DP 50% shortcut, and copy unpaid bill summary',
+    (tester) async {
+      String? copiedBill;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copiedBill = (call.arguments as Map)['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      final storage = TestStorage();
+      await storage.writeItem(
+        null,
+        'Kaos Oversize',
+        5,
+        costPrice: 50000,
+        salePrice: 80000,
+      );
+
+      await tester.pumpWidget(StoklyApp(storage: storage));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Catat penjualan'));
+      await tester.pumpAndSettle();
+
+      // Use + stepper to increment quantity from 1 to 2 (total Rp 160.000).
+      await tester.tap(find.byTooltip('Tambah jumlah'));
+      await tester.pumpAndSettle();
+      expect(find.text('Rp 160.000'), findsOneWidget);
+
+      // Select Belum lunas and tap DP 50% shortcut (Rp 80.000).
+      await tester.tap(find.text('Belum lunas'));
+      await tester.pumpAndSettle();
+      final dp50 = find.text('DP 50% (Rp 80.000)');
+      await tester.ensureVisible(dp50);
+      await tester.pumpAndSettle();
+      await tester.tap(dp50);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Nama pembeli (opsional)'),
+        'Siti',
+      );
+      await tester.tap(find.text('Simpan'));
+      await tester.pumpAndSettle();
+
+      // Tap Belum lunas card on Dashboard -> jumps to Penjualan filtered to Belum lunas.
+      await tester.tap(find.text('Belum lunas'));
+      await tester.pumpAndSettle();
+      expect(find.text('Siti'), findsOneWidget);
+
+      // Tap Salin tagihan button and verify clipboard text.
+      await tester.tap(find.byTooltip('Salin tagihan'));
+      await tester.pumpAndSettle();
+      expect(copiedBill, contains('Pembeli: Siti'));
+      expect(copiedBill, contains('Total: Rp 160.000'));
+      expect(copiedBill, contains('Sudah dibayar: Rp 80.000'));
+      expect(copiedBill, contains('Sisa tagihan: Rp 80.000'));
+    },
+  );
 }
 
 Future<void> openInventory(WidgetTester tester, TestStorage storage) async {
@@ -1388,13 +1606,22 @@ class TestStorage extends StoklyStorage {
   Future<List<Map<String, Object?>>> cash() async => _cash;
 
   @override
-  Future<void> recordCash(CashKind kind, int amount, String note) async {
+  Future<void> recordCash(
+    CashKind kind,
+    int amount,
+    String note, {
+    String? customerName,
+    int? paidAmount,
+  }) async {
+    final trimmedCustomer = customerName?.trim() ?? '';
     _cash.add({
       'id': _cash.length + 1,
       'kind': kind.name,
       'origin': CashOrigin.manual.name,
       'amount': amount,
       'note': note,
+      if (trimmedCustomer.isNotEmpty) 'customer_name': trimmedCustomer,
+      if (kind == CashKind.income) 'paid_amount': paidAmount ?? amount,
       'created_at': DateTime.utc(2026, 12, 14).toIso8601String(),
     });
   }
@@ -1411,7 +1638,18 @@ class TestStorage extends StoklyStorage {
     required int id,
     required int amount,
     required String note,
-  }) => _updateCash(id, CashKind.income, amount, note);
+    String? customerName,
+    int? paidAmount,
+  }) async {
+    final row = _cash.singleWhere(
+      (row) => row['id'] == id && row['kind'] == CashKind.income.name,
+    );
+    final trimmedCustomer = customerName?.trim() ?? '';
+    row['amount'] = amount;
+    row['note'] = note;
+    row['customer_name'] = trimmedCustomer.isEmpty ? null : trimmedCustomer;
+    row['paid_amount'] = paidAmount ?? amount;
+  }
 
   @override
   Future<void> updateExpense({
@@ -1439,6 +1677,8 @@ class TestStorage extends StoklyStorage {
     required int quantity,
     required int unitPrice,
     String note = '',
+    String? customerName,
+    int? paidAmount,
   }) async {
     final row = _cash.singleWhere(
       (r) =>
@@ -1458,11 +1698,28 @@ class TestStorage extends StoklyStorage {
     final unitCost = oldCost != null
         ? oldCost ~/ oldQty
         : item['cost_price'] as int?;
+    final total = quantity * unitPrice;
     final summary = '${quantity}x ${item['name']}';
-    row['amount'] = quantity * unitPrice;
+    final trimmedCustomer = customerName?.trim() ?? '';
+    row['amount'] = total;
     row['quantity'] = quantity;
     row['cost_of_goods'] = unitCost == null ? null : quantity * unitCost;
     row['note'] = note.trim().isEmpty ? summary : '$summary · ${note.trim()}';
+    row['customer_name'] = trimmedCustomer.isEmpty ? null : trimmedCustomer;
+    row['paid_amount'] = paidAmount ?? total;
+  }
+
+  @override
+  Future<void> addSalePayment({required int id, required int payment}) async {
+    final row = _cash.singleWhere(
+      (r) => r['id'] == id && r['kind'] == CashKind.income.name,
+    );
+    final total = row['amount'] as int;
+    final currentPaid = cashPaidAmount(row);
+    if (payment <= 0 || currentPaid + payment > total) {
+      throw StateError('Nominal pembayaran tidak valid.');
+    }
+    row['paid_amount'] = currentPaid + payment;
   }
 
   @override
@@ -1535,6 +1792,8 @@ class TestStorage extends StoklyStorage {
     required int quantity,
     required int unitPrice,
     String note = '',
+    String? customerName,
+    int? paidAmount,
   }) async {
     final item = _items[itemId]!;
     final currentQty = item['quantity'] as int;
@@ -1547,7 +1806,13 @@ class TestStorage extends StoklyStorage {
     final fullNote = note.trim().isEmpty
         ? summary
         : '$summary · ${note.trim()}';
-    await recordCash(CashKind.income, quantity * unitPrice, fullNote);
+    await recordCash(
+      CashKind.income,
+      quantity * unitPrice,
+      fullNote,
+      customerName: customerName,
+      paidAmount: paidAmount,
+    );
     _cash.last['origin'] = CashOrigin.sale.name;
     _cash.last['item_id'] = itemId;
     _cash.last['quantity'] = quantity;

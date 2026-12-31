@@ -33,7 +33,7 @@ class StoklyStorage {
       return await factory.openDatabase(
         location,
         options: OpenDatabaseOptions(
-          version: 7,
+          version: 8,
           onUpgrade: (db, from, _) async {
             if (from < 2) await _createShopTable(db);
             if (from < 3) {
@@ -62,6 +62,14 @@ class StoklyStorage {
               await db.execute('ALTER TABLE cash ADD COLUMN item_id INTEGER');
               await db.execute('ALTER TABLE cash ADD COLUMN quantity INTEGER');
             }
+            if (from < 8) {
+              await db.execute(
+                'ALTER TABLE cash ADD COLUMN customer_name TEXT',
+              );
+              await db.execute(
+                'ALTER TABLE cash ADD COLUMN paid_amount INTEGER CHECK (paid_amount >= 0)',
+              );
+            }
           },
           onCreate: (db, _) async {
             await db.execute('''
@@ -85,7 +93,9 @@ class StoklyStorage {
                 origin TEXT,
                 cost_of_goods INTEGER,
                 item_id INTEGER,
-                quantity INTEGER
+                quantity INTEGER,
+                customer_name TEXT,
+                paid_amount INTEGER CHECK (paid_amount >= 0)
               )
             ''');
             await _createShopTable(db);
@@ -240,8 +250,28 @@ class StoklyStorage {
   Future<List<Map<String, Object?>>> cash() async =>
       (await database).query('cash', orderBy: 'id DESC');
 
-  Future<void> recordCash(CashKind kind, int amount, String note) async {
-    await (await database).insert('cash', _cashValues(kind, amount, note));
+  Future<void> recordCash(
+    CashKind kind,
+    int amount,
+    String note, {
+    String? customerName,
+    int? paidAmount,
+  }) async {
+    final normalizedPaid = _normalizePaidAmount(
+      kind: kind,
+      amount: amount,
+      paidAmount: paidAmount,
+    );
+    await (await database).insert(
+      'cash',
+      _cashValues(
+        kind,
+        amount,
+        note,
+        customerName: _normalizeCustomerName(customerName),
+        paidAmount: normalizedPaid,
+      ),
+    );
   }
 
   Future<void> updateCapital({
@@ -260,13 +290,28 @@ class StoklyStorage {
     required int id,
     required int amount,
     required String note,
-  }) => _updateCashEntry(
-    id: id,
-    kind: CashKind.income,
-    amount: amount,
-    note: note,
-    notFoundMessage: 'Catatan penjualan tidak ditemukan.',
-  );
+    String? customerName,
+    int? paidAmount,
+  }) async {
+    if (amount <= 0) throw ArgumentError.value(amount, 'amount');
+    final normalizedPaid = _normalizePaidAmount(
+      kind: CashKind.income,
+      amount: amount,
+      paidAmount: paidAmount,
+    );
+    final updated = await (await database).update(
+      'cash',
+      {
+        'amount': amount,
+        'note': note.trim(),
+        'customer_name': _normalizeCustomerName(customerName),
+        'paid_amount': normalizedPaid,
+      },
+      where: 'id = ? AND kind = ?',
+      whereArgs: [id, CashKind.income.name],
+    );
+    if (updated == 0) throw StateError('Catatan penjualan tidak ditemukan.');
+  }
 
   Future<void> updateExpense({
     required int id,
@@ -302,6 +347,8 @@ class StoklyStorage {
     required int quantity,
     required int unitPrice,
     String note = '',
+    String? customerName,
+    int? paidAmount,
   }) async {
     if (quantity <= 0 || unitPrice <= 0) {
       throw ArgumentError('Quantity and unitPrice must be positive.');
@@ -340,6 +387,11 @@ class StoklyStorage {
       }
       final nextItemQty = availableQty - quantity;
       final total = _transactionTotal(quantity, unitPrice);
+      final normalizedPaid = _normalizePaidAmount(
+        kind: CashKind.income,
+        amount: total,
+        paidAmount: paidAmount,
+      );
       final oldCostOfGoods = entry['cost_of_goods'] as int?;
       final int? unitCost = oldCostOfGoods != null
           ? oldCostOfGoods ~/ oldQty
@@ -367,7 +419,42 @@ class StoklyStorage {
           'quantity': quantity,
           'cost_of_goods': costOfGoods,
           'note': fullNote,
+          'customer_name': _normalizeCustomerName(customerName),
+          'paid_amount': normalizedPaid,
         },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    });
+  }
+
+  Future<void> addSalePayment({required int id, required int payment}) async {
+    if (payment <= 0) {
+      throw ArgumentError.value(payment, 'payment');
+    }
+    await (await database).transaction((tx) async {
+      final rows = await tx.query(
+        'cash',
+        where: 'id = ? AND kind = ?',
+        whereArgs: [id, CashKind.income.name],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError('Catatan penjualan tidak ditemukan.');
+      }
+      final row = rows.single;
+      final total = row['amount'] as int;
+      final currentPaid = cashPaidAmount(row);
+      final remaining = total - currentPaid;
+      if (remaining <= 0) {
+        throw StateError('Penjualan ini sudah lunas.');
+      }
+      if (payment > remaining) {
+        throw StateError('Nominal pembayaran melebihi sisa tagihan.');
+      }
+      await tx.update(
+        'cash',
+        {'paid_amount': currentPaid + payment},
         where: 'id = ?',
         whereArgs: [id],
       );
@@ -503,6 +590,8 @@ class StoklyStorage {
     required int quantity,
     required int unitPrice,
     String note = '',
+    String? customerName,
+    int? paidAmount,
   }) async {
     if (quantity <= 0 || unitPrice <= 0) {
       throw ArgumentError('Quantity and unitPrice must be positive.');
@@ -524,6 +613,11 @@ class StoklyStorage {
         throw StateError('Stok $name tidak mencukupi.');
       }
       final total = _transactionTotal(quantity, unitPrice);
+      final normalizedPaid = _normalizePaidAmount(
+        kind: CashKind.income,
+        amount: total,
+        paidAmount: paidAmount,
+      );
       final unitCost = rows.single['cost_price'] as int?;
       final costOfGoods = unitCost == null
           ? null
@@ -548,6 +642,8 @@ class StoklyStorage {
           costOfGoods: costOfGoods,
           itemId: itemId,
           quantity: quantity,
+          customerName: _normalizeCustomerName(customerName),
+          paidAmount: normalizedPaid,
         ),
       );
     });
@@ -640,7 +736,25 @@ class StoklyStorage {
     return total.toInt();
   }
 
-  Map<String, Object> _cashValues(
+  static String? _normalizeCustomerName(String? name) {
+    final trimmed = name?.trim() ?? '';
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  static int? _normalizePaidAmount({
+    required CashKind kind,
+    required int amount,
+    int? paidAmount,
+  }) {
+    if (kind != CashKind.income) return null;
+    final paid = paidAmount ?? amount;
+    if (paid < 0 || paid > amount) {
+      throw ArgumentError.value(paid, 'paidAmount');
+    }
+    return paid;
+  }
+
+  Map<String, Object?> _cashValues(
     CashKind kind,
     int amount,
     String note, {
@@ -648,12 +762,16 @@ class StoklyStorage {
     int? costOfGoods,
     int? itemId,
     int? quantity,
+    String? customerName,
+    int? paidAmount,
   }) => {
     'kind': kind.name,
     'origin': origin.name,
     'cost_of_goods': ?costOfGoods,
     'item_id': ?itemId,
     'quantity': ?quantity,
+    'customer_name': ?customerName,
+    'paid_amount': ?paidAmount,
     'amount': amount,
     'note': note,
     'created_at': DateTime.now().toUtc().toIso8601String(),
@@ -714,6 +832,19 @@ class StoklyStorage {
   }
 }
 
+/// Returns the actual paid amount for a cash entry (defaults to full `amount`).
+int cashPaidAmount(Map<String, Object?> row) {
+  final amount = row['amount'] as int;
+  if (row['kind'] != CashKind.income.name) return amount;
+  final paid = row['paid_amount'] as int?;
+  if (paid == null) return amount;
+  return paid.clamp(0, amount);
+}
+
+/// Returns the unpaid remaining amount for a cash entry (0 when fully paid).
+int cashRemainingAmount(Map<String, Object?> row) =>
+    (row['amount'] as int) - cashPaidAmount(row);
+
 /// Computes rounded weighted-average unit cost when restocking an existing item.
 int weightedAverageCost({
   required int currentQuantity,
@@ -766,6 +897,8 @@ String encodeStoklyBackup({
           'cost_of_goods': row['cost_of_goods'],
           'item_id': row['item_id'],
           'quantity': row['quantity'],
+          'customer_name': row['customer_name'],
+          'paid_amount': row['paid_amount'],
           'amount': row['amount'],
           'note': row['note'],
           'created_at': row['created_at'],
@@ -876,6 +1009,8 @@ decodeStoklyBackup(String rawJson) {
     final costOfGoods = entry['cost_of_goods'];
     final itemId = entry['item_id'];
     final quantity = entry['quantity'];
+    final customerName = entry['customer_name'];
+    final paidAmount = entry['paid_amount'];
     final amount = entry['amount'];
     final note = entry['note'];
     final createdAt = entry['created_at'];
@@ -888,13 +1023,20 @@ decodeStoklyBackup(String rawJson) {
         (costOfGoods != null && (costOfGoods is! int || costOfGoods < 0)) ||
         (itemId != null && itemId is! int) ||
         (quantity != null && (quantity is! int || quantity <= 0)) ||
+        (customerName != null && customerName is! String) ||
         amount is! int ||
         amount <= 0 ||
+        (paidAmount != null &&
+            (paidAmount is! int || paidAmount < 0 || paidAmount > amount)) ||
         note is! String ||
         createdAt is! String ||
         DateTime.tryParse(createdAt) == null) {
       throw const FormatException('Data transaksi kas tidak valid.');
     }
+
+    final normalizedCustomer = customerName is String && customerName.trim().isNotEmpty
+        ? customerName.trim()
+        : null;
 
     cash.add({
       'id': id,
@@ -903,6 +1045,8 @@ decodeStoklyBackup(String rawJson) {
       'cost_of_goods': costOfGoods,
       'item_id': itemId,
       'quantity': quantity,
+      'customer_name': normalizedCustomer,
+      'paid_amount': paidAmount,
       'amount': amount,
       'note': note,
       'created_at': createdAt,
